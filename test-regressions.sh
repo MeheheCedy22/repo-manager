@@ -366,7 +366,7 @@ if command -v python3 >/dev/null; then
   mkdir "$S/fakebin"
   printf '#!/bin/sh\ncase "$*" in *--filter*) exit 1 ;; esac\nexit 3\n' >"$S/fakebin/fzf"
   chmod +x "$S/fakebin/fzf"
-  out=$(PATH=$S/fakebin:$PATH menu 0)
+  out=$(PATH=$S/fakebin:$PATH menu ^ 0)
   check "fzf fails: exit 0"             test $? = 0
   check "fzf fails: built-in menu"      test "$(items "$out")" = 13
 
