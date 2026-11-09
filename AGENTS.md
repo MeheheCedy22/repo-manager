@@ -1,0 +1,88 @@
+# repo-manager
+
+Bash tool that fetches, pulls, pushes and inspects many local git repositories at once. It is git-platform independent (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, Azure DevOps, self-hosted): it only uses plain `git`, normally over SSH. A PowerShell port is planned.
+
+## Layout
+
+- `repo-manager.sh` - the whole tool (single file, v2.0.0).
+- `AGENTS.md` - this file. `CLAUDE.md` only imports it.
+- Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
+
+## Requirements
+
+bash >= 4.4, git >= 2.23 (`%(worktreepath)`), jq >= 1.6, optional `timeout`/`gtimeout`. No other dependencies. Do not add any (no Python, no `column`, no `flock`).
+
+## Commands
+
+```
+repo-manager.sh [options] <command>
+  fetch | pull | push | sync | status | log | list | report
+  source add NAME PATH [-d N] | remove | list | enable | disable
+  exclude add|remove|list PATTERN
+  config show | path | set KEY VALUE
+options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --json  -v  -q  --color WHEN
+```
+
+Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usage, 130/143 interrupted.
+
+## Hard rules (never break these)
+
+1. No cloning, no API calls, no credential storage. Local repos only.
+2. Pull is `--ff-only`. Never merge, rebase, reset, stash or force anything.
+3. Push only to a branch's existing upstream with an explicit refspec. No `--force`, no tags, no new remote branches.
+4. Never touch a worktree that has tracked-file changes or a merge/rebase/cherry-pick/revert/bisect in progress. Untracked files do not count as dirty.
+5. Branches not checked out anywhere are fast-forwarded with `git fetch . <upstream>:refs/heads/<b>` (working trees untouched).
+6. Network git calls must never prompt or hang: `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode` options appended to `core.sshCommand` (user's `GIT_SSH_COMMAND`/`GIT_SSH` win), wrapped in `timeout`.
+7. `--dry-run` makes no network calls and writes nothing (no state, no lock).
+8. One writer: mutating commands (`fetch pull push sync`) take the lock dir; only the parent process writes `state.json`.
+
+## Architecture
+
+- **Parent** (`cmd_repos`): load config -> `resolve_roots` -> `discover_repos` -> launch one background subshell worker per repo, capped at `$JOBS` with `wait -n` -> stream results in sorted order via `flush_ready` -> merge `results.json` into state -> summary -> exit code.
+- **Worker** (`process_repo`, globals prefixed `W_`): runs `w_init`, then per command `w_fetch`, `w_snapshot`, `w_pull`, `w_push`, `w_status`, `w_log`, then `w_finalize`. Each worker writes `$TMP/<idx>.{out,status,json,ev,br,ro}`; the parent never parses worker stdout.
+- **Events** are the single source of truth: `level<TAB>branch<TAB>action<TAB>message`, with levels `info out plan act warn error`. Human output and JSON are both derived from them. Repo status = error > warn > changed > ok.
+- **Branch snapshot** comes from one `git for-each-ref` using `\x1f` as the field separator (branch names cannot contain control characters). Ahead/behind is parsed from `%(upstream:track,nobracket)`.
+- **Discovery**: `find ... -name .git -print0 -prune` with `-maxdepth depth+1`, prune list from config, then two passes: collect all roots, then drop nested repos, duplicates, linked worktrees (`.git` file whose gitdir matches `/worktrees/<name>`) and exclusions.
+- **State** is keyed by absolute repo path; entries for repos that no longer exist are pruned on write.
+
+## Config (`config.json`, version 2)
+
+```json
+{ "version": 2,
+  "settings": { "maxDepth": 4, "jobs": 4, "networkTimeoutSeconds": 120, "includeNestedRepos": false,
+                "sshOptions": "-o BatchMode=yes -o ConnectTimeout=15 ...", "pruneDirs": ["node_modules"],
+                "hostProviders": { "git.example.com": "gitlab" } },
+  "sources": [ { "name": "work", "path": "/abs/path", "maxDepth": 2, "enabled": true } ],
+  "exclusions": [] }
+```
+
+v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automatically; the old file is kept as `config.json.v1.bak`. An invalid or v1 `state.json` is moved aside and recreated. Keep the schema stable: the PowerShell port must read the same files.
+
+## Conventions and gotchas
+
+- Script runs with `set -Eeuo pipefail` and `inherit_errexit`. Use `if` instead of a trailing `[[ ]] && cmd`, use `x=$((x+1))` instead of a bare `((x++))`, and split `local x; x=$(...)`.
+- Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`/`usage_err` exit directly.
+- Workers run with `set +e` and `trap - ERR`; they must never abort the other repos. A missing result file is turned into an error entry by `synth_crash`.
+- `export LC_ALL=C` is set after UI setup so git messages can be pattern-matched in `classify_git_error`. Add new patterns there rather than parsing raw git output elsewhere.
+- Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
+- In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
+- Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
+- Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).
+- shellcheck: the `disable=SC2016` and `SC2329` directives must stay above the first command to count as file-wide.
+- Cleanup: the EXIT trap only acts in the main shell (`BASHPID == MAIN_PID`) and kills the whole process tree of running workers via `kill_tree`.
+
+## Testing
+
+No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MANAGER_HOME` to a temp dir):
+
+1. Create bare remotes (`git init --bare -b main`), clone them, advance remotes from a second clone.
+2. Cover: behind (checked out and not checked out), ahead (push), diverged, dirty tree, upstream gone, branch checked out in a linked worktree, bisect in progress, repo with no remote, empty repo, detached HEAD, corrupt `.git`, repo inside `node_modules`, excluded repo, nested repo.
+3. Run `sync -n`, `sync`, `sync -q` (second run must be a no-op), `--json | jq`, lock held (exit 3), stale lock, `-j 8` over ~60 repos (output order must stay sorted), SIGINT (no leftover tmp dir, lock or child processes), v1 config migration.
+4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean.
+
+SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
+
+## Roadmap
+
+- `Manage-Repos.ps1` port with the same commands, config and state schema, and the same safety rules.
+- Possible opt-in features (not implemented, ask first): pushing new local branches, creating local branches for remote-only ones, treating untracked files as dirty.
