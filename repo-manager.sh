@@ -20,9 +20,15 @@
 # shellcheck disable=SC2016  # jq filters are intentionally single-quoted
 # shellcheck disable=SC2329  # on_err/cleanup are invoked through trap
 
-if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ] ||
-   { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
-  echo "repo-manager: bash >= 4.4 is required (found: ${BASH_VERSION:-not bash}). macOS: brew install bash" >&2
+# Probe the newer features this script uses. Chained with && because set -e is ignored inside an if condition.
+# The eval hides array syntax from shells like dash, which would fail to parse this block and skip the message.
+if ! ( shopt -s inherit_errexit extglob &&
+       declare -A _map &&
+       mapfile -d '' -t _lines </dev/null &&
+       printf -v _now '%(%Y)T' -1 &&
+       { true & wait -n; } &&
+       eval 'set -u; _empty=(); : "${_empty[@]}" "${BASH_VERSION,,}"' ) 2>/dev/null; then
+  echo "repo-manager: this shell lacks required features, bash >= 4.4 is needed (found: ${BASH_VERSION:-not bash}). macOS: brew install bash" >&2
   exit 1
 fi
 
