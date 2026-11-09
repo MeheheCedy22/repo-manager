@@ -47,7 +47,32 @@ readonly DEF_TIMEOUT=120
 readonly DEF_SSH_OPTS='-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'
 readonly DEF_PRUNE='["node_modules",".cache",".venv","venv",".tox","__pycache__",".gradle",".npm",".cargo"]'
 
-APP_DIR=${REPO_MANAGER_HOME:-${HOME:-}/.repo-manager}
+fullpath() { # path [base dir, default $PWD] -> absolute path. Existing parts are resolved physically; the rest may not exist yet
+  local p=$1 base=${2:-$PWD} tail="" part
+  local -a parts=()
+  # shortcut: ~otheruser/ is treated as a relative path, expand it here if anyone needs it
+  # shellcheck disable=SC2088  # literal "~" typed by the user (quoted), expand it ourselves
+  if [[ $p == "~" || $p == "~/"* ]]; then p=${HOME:-}${p#\~}; fi
+  if [[ $p != /* ]]; then p=$base/$p; fi # absolute from here on, so cd cannot be redirected by CDPATH
+  while [[ ! -d $p ]]; do
+    tail=${p##*/}/$tail
+    p=${p%/*}
+    p=${p:-/}
+  done
+  p=$(cd -P -- "$p" 2>/dev/null && pwd -P) || return 1
+  p=${p%/}
+  IFS=/ read -ra parts <<<"$tail"
+  for part in "${parts[@]}"; do
+    case $part in
+      ""|.) ;;
+      ..) p=${p%/*} ;;
+      *) p=$p/$part ;;
+    esac
+  done
+  printf '%s' "${p:-/}"
+}
+
+APP_DIR=$(fullpath "${REPO_MANAGER_HOME:-${HOME:-}/.repo-manager}") || { echo "repo-manager: cannot resolve the app directory" >&2; exit 1; }
 if [[ $APP_DIR == "/.repo-manager" ]]; then echo "repo-manager: HOME is not set" >&2; exit 1; fi
 CONFIG_FILE=$APP_DIR/config.json
 STATE_FILE=$APP_DIR/state.json
@@ -89,13 +114,13 @@ TIMEOUT_BIN=""
 # ------------------------------------------------------------------ UI
 C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST=''
 E_RED='' E_YEL='' E_RST=''
-SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|'
+SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>'
 
 setup_ui() {
   local lc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
   lc=${lc,,}
   if [[ $lc == *utf-8* || $lc == *utf8* ]]; then
-    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·'
+    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯'
   fi
   if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
     if [[ -t 1 || $COLOR_MODE == always ]]; then
@@ -161,10 +186,12 @@ REPOSITORY COMMANDS (act on every branch of every discovered repository)
 
 CONFIGURATION COMMANDS
   source add NAME PATH [-d DEPTH]   add a directory that is scanned recursively
+                                    (PATH may be relative or start with ~; it is saved as a full path)
   source remove NAME | list | enable NAME | disable NAME
   exclude add PATTERN | remove PATTERN | list
-                                    PATTERN = absolute path (also excludes everything below it),
-                                    repo folder name, or glob matched against the absolute path
+                                    PATTERN = path (also excludes everything below it; relative paths
+                                    are saved as full paths), repo folder name, or glob matched
+                                    against the absolute path
   config show | path | set KEY VALUE
                                     keys: maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
 
@@ -213,11 +240,19 @@ confirm() {
   [[ $a =~ ^[Yy] ]]
 }
 
-abspath() { # physical absolute path of an existing directory
-  local p=$1
-  # shellcheck disable=SC2088  # literal "~" typed by the user (quoted), expand it ourselves
-  if [[ $p == "~" || $p == "~/"* ]]; then p=${HOME}${p#\~}; fi
-  if [[ -d $p ]]; then (cd -P -- "$p" 2>/dev/null && pwd -P); else return 1; fi
+abspath() { # path [base dir] -> physical absolute path of an existing directory
+  local p
+  p=$(fullpath "$1" "${2:-}") || return 1
+  if [[ ! -d $p ]]; then return 1; fi
+  printf '%s' "$p"
+}
+
+exclude_pattern() { # what looks like a path becomes a full path; repo names and patterns starting with a glob stay as typed
+  case $1 in
+    [*?[]*) printf '%s' "$1" ;;
+    */*|.|..|"~") fullpath "$1" ;;
+    *) if [[ -d $1 ]]; then fullpath "$1"; else printf '%s' "$1"; fi ;;
+  esac
 }
 
 json_edit() { # file, then jq args (filter last); atomic in-place update
@@ -362,7 +397,7 @@ state_ensure() {
 
 load_config() {
   local -a v=()
-  local h p
+  local h p i
   config_ensure
   mapfile -t v < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" '
     (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
@@ -378,6 +413,12 @@ load_config() {
 
   mapfile -t PRUNE_DIRS < <(jq -r --argjson d "$DEF_PRUNE" '(.settings.pruneDirs // $d) | .[]' "$CONFIG_FILE")
   mapfile -t EXCLUSIONS < <(jq -r '(.exclusions // []) | .[] | select(type == "string" and length > 0)' "$CONFIG_FILE")
+  for i in "${!EXCLUSIONS[@]}"; do # hand-edited relative paths count from the config's own directory
+    # shellcheck disable=SC2088  # matching a literal "~", not expanding it
+    case ${EXCLUSIONS[i]} in
+      ./*|../*|"~"|"~/"*) EXCLUSIONS[i]=$(fullpath "${EXCLUSIONS[i]}" "$APP_DIR") ;;
+    esac
+  done
   mapfile -t SRC_LINES < <(jq -r '(.sources // []) | .[]
       | [ .name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end) ] | @tsv' "$CONFIG_FILE")
 
@@ -464,7 +505,7 @@ discover_repos() {
   local -a cands=() fargs=()
   for entry in "${ROOTS[@]}"; do
     IFS=$'\t' read -r rname rpath rdepth <<<"$entry"
-    if ! rpath=$(abspath "$rpath"); then warn "source '$rname': directory not found: ${entry#*$'\t'}"; continue; fi
+    if ! rpath=$(abspath "$rpath" "$APP_DIR"); then warn "source '$rname': directory not found: ${entry#*$'\t'}"; continue; fi
     fargs=("$rpath" -mindepth 1 -maxdepth $((rdepth + 1)))
     if (( ${#PRUNE_DIRS[@]} )); then
       fargs+=('(')
@@ -1020,7 +1061,7 @@ cmd_repos() {
       if (( ! DRY_RUN )) && ! acquire_lock; then EXIT_CODE=3; return 0; fi ;;
   esac
 
-  TMP=$(mktemp -d "${TMPDIR:-/tmp}/repoman.XXXXXX") || die "cannot create temp dir"
+  TMP=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman.XXXXXX") || die "cannot create temp dir"
   NEXT=0
   log INFO "run: cmd=$CMD repos=$TOTAL jobs=$JOBS dry_run=$DRY_RUN"
   if (( ! JSON )) && (( DRY_RUN )); then printf '%s(dry run: no network access, nothing will be changed)%s\n' "$C_CYN" "$C_RST"; fi
@@ -1202,11 +1243,11 @@ cmd_source() {
       note "Source '$name' ${sub}d" ;;
     list|ls)
       if (( JSON )); then jq '.sources' "$CONFIG_FILE"; return 0; fi
-      local n p d e ex
+      local n p d e ex full
       printf '%s%-14s %-8s %-6s %s%s\n' "$C_BLD" NAME ENABLED DEPTH PATH "$C_RST"
       while IFS=$'\t' read -r n p d e; do
         ex=""
-        if [[ ! -d $p ]]; then ex=" ${C_RED}(missing)${C_RST}"; fi
+        if full=$(abspath "$p" "$APP_DIR"); then p=$full; else ex=" ${C_RED}(missing)${C_RST}"; fi
         printf '%-14s %-8s %-6s %s%s\n' "$n" "$e" "${d/null/default}" "$p" "$ex"
       done < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
       ;;
@@ -1220,8 +1261,7 @@ cmd_exclude() {
   case $sub in
     add|remove|rm)
       [[ -n $pat ]] || usage_err "usage: $PROG exclude $sub PATTERN"
-      if abs=$(abspath "$pat" 2>/dev/null); then :; else abs=""; fi
-      [[ -n $abs ]] || abs=$pat
+      abs=$(exclude_pattern "$pat") || abs=$pat
       if [[ $sub == add ]]; then
         json_edit "$CONFIG_FILE" --arg p "$abs" '.exclusions = ((.exclusions // []) + [$p] | unique)'
         note "Excluded: $abs"
@@ -1263,20 +1303,76 @@ cmd_config() {
 }
 
 # ------------------------------------------------------------------ interactive menu
+menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
+menu_item() { printf '   %s%s%s  %-13s%s%s%s\n' "$C_CYN" "$1" "$C_RST" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
+
+menu_draw() {
+  local rule n
+  load_config
+  n=$(jq '[.sources[] | select(.enabled != false)] | length' "$CONFIG_FILE")
+  printf -v rule '%*s' 52 ''
+  printf '\n  %s%sRepo Manager%s %s%s%s\n' "$C_BLD" "$C_CYN" "$C_RST" "$C_DIM" "$VERSION" "$C_RST"
+  printf '  %s%s%s\n' "$C_DIM" "${rule// /$SYM_RULE}" "$C_RST"
+  if (( n == 0 )); then
+    printf '  %sNo sources yet: press a to add one.%s\n' "$C_YEL" "$C_RST"
+  else
+    printf '  Sources enabled: %s\n' "$n"
+  fi
+  if (( DRY_RUN )); then printf '  %sDry run is on: nothing will be changed.%s\n' "$C_YEL" "$C_RST"; fi
+
+  menu_head "Repositories"
+  menu_item 1 "Fetch" "download updates from all remotes"
+  menu_item 2 "Pull" "fast-forward branches that are behind"
+  menu_item 3 "Push" "send branches that are ahead"
+  menu_item 4 "Sync" "fetch, pull and push in one pass"
+  menu_item 5 "Status" "uncommitted changes, ahead, behind"
+  menu_item 6 "Last commit" "newest commit per repository"
+  menu_item 7 "Report" "last saved state, no git calls"
+  menu_item 8 "List" "discovered repositories"
+  menu_head "Sources"
+  menu_item 9 "Show sources"
+  menu_item a "Add source"
+  menu_head "Options"
+  menu_item d "Dry run" "$( ((DRY_RUN)) && echo on || echo off )"
+  menu_item 0 "Exit"
+  echo
+}
+
+menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab completion
+  # readline needs the user's locale: under LC_ALL=C it garbles non-ASCII paths
+  LC_ALL=$USER_LC_ALL read -e -r -i "${2:-}" -p "$1" REPLY
+}
+
+menu_add_source() {
+  local abs name depth
+  menu_head "Add source"
+  printf '  %sRelative paths start at %s. Tab completes, empty cancels.%s\n\n' "$C_DIM" "$PWD" "$C_RST"
+  menu_ask '  Directory: ' || return 0
+  if [[ -z $REPLY ]]; then return 0; fi
+  if ! abs=$(abspath "$REPLY"); then err "directory does not exist: $REPLY"; return 0; fi
+  printf '  Full path: %s\n' "$abs"
+  name=${abs##*/}
+  menu_ask '  Name: ' "${name//[^A-Za-z0-9._-]/_}" || return 0
+  name=$REPLY
+  menu_ask "  Search depth (empty = $DEPTH): " || return 0
+  depth=$REPLY
+  if (( DRY_RUN )); then
+    printf '  %sDry run: would add source %s -> %s%s\n' "$C_CYN" "$name" "$abs" "$C_RST"
+    return 0
+  fi
+  ( source_add_impl "$name" "$abs" "$depth" ) || true # subshell: a rejected name must not close the menu
+}
+
 interactive_menu() {
-  local choice
+  local choice pause clear=''
+  if [[ ${TERM:-dumb} != dumb ]]; then clear=$'\e[H\e[2J'; fi
   while true; do
-    printf '\n%s=== Repo Manager ===%s  %s(dry run: %s)%s\n' "$C_BLD" "$C_RST" "$C_DIM" "$( ((DRY_RUN)) && echo on || echo off )" "$C_RST"
-    cat <<'EOF'
- 1) Fetch all          5) Status (uncommitted / ahead / behind)
- 2) Pull all           6) Last commit per repo
- 3) Push all           7) Report from saved state
- 4) Sync (fetch+pull+push)   8) List repositories
- 9) Sources            d) Toggle dry run          0) Exit
-EOF
-    read -r -p "Choice: " choice || return 0
+    printf '%s' "$clear"
+    menu_draw
+    read -r -p "  $C_CYN$SYM_PROMPT$C_RST " choice || return 0
     echo
-    case $choice in
+    pause=1
+    case ${choice,,} in
       0|q) return 0 ;;
       1) CMD=fetch;  cmd_repos ;;
       2) CMD=pull;   cmd_repos ;;
@@ -1287,10 +1383,16 @@ EOF
       7) cmd_report ;;
       8) cmd_list ;;
       9) SUBARGS=(list); cmd_source ;;
-      d) DRY_RUN=$((1 - DRY_RUN)) ;;
-      *) warn "invalid choice" ;;
+      a) menu_add_source ;;
+      d) DRY_RUN=$((1 - DRY_RUN)); pause=0 ;;
+      "") pause=0 ;;
+      *) warn "invalid choice: $choice" ;;
     esac
     EXIT_CODE=0
+    if (( pause )); then
+      echo
+      read -r -p "  ${C_DIM}Press Enter for the menu${C_RST} " _ || return 0
+    fi
   done
 }
 
@@ -1346,6 +1448,7 @@ main() {
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+  USER_LC_ALL=${LC_ALL:-}
   export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
 
   case $CMD in

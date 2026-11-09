@@ -24,7 +24,9 @@ repo-manager.sh [options] <command>
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive menu.
+With no command in a terminal it opens an interactive single-column menu, which can also add sources.
+
+Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
 Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usage, 130/143 interrupted.
 
@@ -59,7 +61,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
   "exclusions": [] }
 ```
 
-v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automatically; the old file is kept as `config.json.v1.bak`. An invalid or v1 `state.json` is moved aside and recreated. Keep the schema stable: the PowerShell port must read the same files.
+v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automatically; the old file is kept as `config.json.v1.bak`. An invalid or v1 `state.json` is moved aside and recreated. Keep the schema stable: the PowerShell port must read the same files. Relative paths in a hand-edited `config.json` count from the config's own directory, so results never depend on where the tool is run from.
 
 ## Conventions and gotchas
 
@@ -72,6 +74,8 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
 - Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).
 - A branch being rebased or bisected has an empty `%(worktreepath)` because HEAD is detached, so `w_find_held` reads `head-name` and `BISECT_START` in every worktree. Do not rely on git refusing the update: git 2.25 moves the ref anyway.
+- Convert user paths with `fullpath` (may not exist yet) or `abspath` (must be an existing directory). Never use a bare `cd` on a relative path: with `CDPATH` set it goes elsewhere and prints the directory.
+- Menu prompts use `menu_ask`, which runs `read -e` with `USER_LC_ALL`: under `LC_ALL=C`, readline garbles non-ASCII input. Run anything that can `die` or `usage_err` from the menu in a subshell, or it closes the menu.
 - shellcheck: the `disable=SC2016` and `SC2329` directives must stay above the first command to count as file-wide.
 - Cleanup: the EXIT trap only acts in the main shell (`BASHPID == MAIN_PID`) and kills the whole process tree of running workers via `kill_tree`.
 
@@ -83,6 +87,8 @@ No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MA
 2. Cover: behind (checked out and not checked out), ahead (push), diverged, dirty tree, upstream gone, branch checked out in a linked worktree, bisect or rebase in progress on a branch that is behind, repo with no remote, empty repo, detached HEAD, corrupt `.git`, repo inside `node_modules`, excluded repo, nested repo.
 3. Run `sync -n`, `sync`, `sync -q` (second run must be a no-op), `--json | jq`, lock held (exit 3), stale lock, `-j 8` over ~60 repos (output order must stay sorted), SIGINT (no leftover tmp dir, lock or child processes), v1 config migration.
 4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean, and `bash test-regressions.sh` must pass.
+
+Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). They send keys at typing speed, because keys sent all at once get lost when readline switches terminal modes.
 
 SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
 
