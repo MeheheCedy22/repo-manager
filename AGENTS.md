@@ -5,6 +5,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 ## Layout
 
 - `repo-manager.sh` - the whole tool (single file, v2.0.0).
+- `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
 
@@ -20,8 +21,10 @@ repo-manager.sh [options] <command>
   source add NAME PATH [-d N] | remove | list | enable | disable
   exclude add|remove|list PATTERN
   config show | path | set KEY VALUE
-options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --json  -v  -q  --color WHEN
+options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
+
+With no command in a terminal it opens an interactive menu.
 
 Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usage, 130/143 interrupted.
 
@@ -33,7 +36,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 4. Never touch a worktree that has tracked-file changes or a merge/rebase/cherry-pick/revert/bisect in progress. Untracked files do not count as dirty.
 5. Branches not checked out anywhere are fast-forwarded with `git fetch . <upstream>:refs/heads/<b>` (working trees untouched).
 6. Network git calls must never prompt or hang: `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode` options appended to `core.sshCommand` (user's `GIT_SSH_COMMAND`/`GIT_SSH` win), wrapped in `timeout`.
-7. `--dry-run` makes no network calls and writes nothing (no state, no lock).
+7. `--dry-run` makes no network calls and writes nothing (no state, no lock, no log, no log rotation). The only exception is first-run setup: creating the app dir and a default or migrated `config.json`.
 8. One writer: mutating commands (`fetch pull push sync`) take the lock dir; only the parent process writes `state.json`.
 
 ## Architecture
@@ -68,6 +71,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
 - Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).
+- A branch being rebased or bisected has an empty `%(worktreepath)` because HEAD is detached, so `w_find_held` reads `head-name` and `BISECT_START` in every worktree. Do not rely on git refusing the update: git 2.25 moves the ref anyway.
 - shellcheck: the `disable=SC2016` and `SC2329` directives must stay above the first command to count as file-wide.
 - Cleanup: the EXIT trap only acts in the main shell (`BASHPID == MAIN_PID`) and kills the whole process tree of running workers via `kill_tree`.
 
@@ -76,9 +80,9 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MANAGER_HOME` to a temp dir):
 
 1. Create bare remotes (`git init --bare -b main`), clone them, advance remotes from a second clone.
-2. Cover: behind (checked out and not checked out), ahead (push), diverged, dirty tree, upstream gone, branch checked out in a linked worktree, bisect in progress, repo with no remote, empty repo, detached HEAD, corrupt `.git`, repo inside `node_modules`, excluded repo, nested repo.
+2. Cover: behind (checked out and not checked out), ahead (push), diverged, dirty tree, upstream gone, branch checked out in a linked worktree, bisect or rebase in progress on a branch that is behind, repo with no remote, empty repo, detached HEAD, corrupt `.git`, repo inside `node_modules`, excluded repo, nested repo.
 3. Run `sync -n`, `sync`, `sync -q` (second run must be a no-op), `--json | jq`, lock held (exit 3), stale lock, `-j 8` over ~60 repos (output order must stay sorted), SIGINT (no leftover tmp dir, lock or child processes), v1 config migration.
-4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean.
+4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean, and `bash test-regressions.sh` must pass.
 
 SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
 

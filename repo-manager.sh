@@ -109,6 +109,7 @@ setup_ui() {
 
 log() { # level message
   local ts
+  if (( DRY_RUN )); then return 0; fi
   printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
   { printf '[%s] [%s] %s\n' "$ts" "$1" "$2" >>"$LOG_FILE"; } 2>/dev/null || true
 }
@@ -267,6 +268,7 @@ rotate_logs() {
   local -a old=()
   printf -v today '%(%Y-%m-%d)T' -1
   LOG_FILE=$LOG_DIR/repoman-$today.log
+  if (( DRY_RUN )); then return 0; fi # rotation moves and deletes files
   if [[ -f $LOG_FILE ]]; then size=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0); fi
   size=${size//[[:space:]]/}
   if (( size > 10485760 )); then
@@ -611,7 +613,7 @@ W_HOST="" W_PROTO="" W_PROVIDER="" W_REMOTEURL="" W_CUR=""
 W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1
 W_REMOTES=()
 W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
-declare -A W_ONCE=()
+declare -A W_ONCE=() W_HELD=()
 readonly FMT=$'%(refname)\x1f%(upstream)\x1f%(upstream:short)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)\x1f%(upstream:track,nobracket)\x1f%(worktreepath)'
 
 w_event() { # level branch action message ; levels: info out plan act warn error
@@ -709,6 +711,24 @@ w_block_reason() { # worktree path -> prints why we must not touch it (nothing i
   return 0
 }
 
+w_find_held() { # fills W_HELD: branch -> worktree where a rebase/bisect holds it (HEAD is detached, so %(worktreepath) is empty)
+  local line wt p b
+  local -a files=()
+  W_HELD=()
+  while IFS= read -r line; do
+    if [[ $line != "worktree "* ]]; then continue; fi
+    wt=${line#worktree }
+    mapfile -t files < <(git -C "$wt" rev-parse --git-path rebase-merge/head-name --git-path rebase-apply/head-name --git-path BISECT_START 2>/dev/null)
+    for p in "${files[@]}"; do
+      if [[ $p != /* ]]; then p=$wt/$p; fi
+      if [[ ! -f $p ]]; then continue; fi
+      b=$(<"$p")
+      b=${b#refs/heads/}
+      if [[ -n $b ]]; then W_HELD[$b]=$wt; fi
+    done
+  done < <(git -C "$W_PATH" worktree list --porcelain 2>/dev/null)
+}
+
 w_fetch() {
   local reason
   if (( ${#W_REMOTES[@]} == 0 )); then w_event info "" fetch "no remotes configured"; return 0; fi
@@ -755,11 +775,16 @@ w_report_branches() { # mode: all | problems
 
 w_pull() {
   local i n wt reason out behind
+  w_find_held
   for i in "${!W_NAME[@]}"; do
     n=${W_NAME[$i]} behind=${W_BEHIND[$i]} wt=${W_WT[$i]}
     if [[ -z ${W_UP[$i]} ]] || (( W_GONE[i] || behind == 0 )); then continue; fi
     if (( W_AHEAD[i] > 0 )); then
       w_event_once "div:$n" warn "$n" pull "diverged ($SYM_UP${W_AHEAD[$i]} $SYM_DN$behind): needs manual merge/rebase; skipped"
+      continue
+    fi
+    if [[ -n ${W_HELD[$n]:-} ]]; then
+      w_event warn "$n" pull "skipped, rebase or bisect in progress in ${W_HELD[$n]}"
       continue
     fi
     if [[ -n $wt ]]; then
@@ -1038,9 +1063,9 @@ cmd_repos() {
       }' "$TMP/results.json" >"$TMP/summary.json"
 
   # log everything noteworthy
-  while IFS=$'\t' read -r lvl rpath br act msg; do
+  while IFS=$'\x1f' read -r lvl rpath br act msg; do # not tab: read would collapse the empty branch column
     log "${lvl^^}" "$rpath${br:+ [$br]} $act: $msg"
-  done < <(jq -r '.[] as $r | $r.events[] | select(.level != "info") | [.level, $r.path, (.branch // ""), .action, .message] | @tsv' "$TMP/results.json")
+  done < <(jq -r '.[] as $r | $r.events[] | select(.level != "info") | [.level, $r.path, (.branch // ""), .action, .message] | join("\u001f")' "$TMP/results.json")
 
   if (( JSON )); then
     jq -n --arg command "$CMD" --argjson dryRun "$( ((DRY_RUN)) && echo true || echo false )" \
@@ -1271,14 +1296,14 @@ EOF
 
 # ------------------------------------------------------------------ argument parsing
 parse_args() {
-  local a
-  local -a args=() pos=()
-  for a in "$@"; do
-    if [[ $a == --*=* ]]; then args+=("${a%%=*}" "${a#*=}"); else args+=("$a"); fi
-  done
-  set -- "${args[@]}"
+  local -a pos=()
   while (( $# )); do
+    # VALUE in "config set KEY VALUE" is data: sshOptions values normally start with "-"
+    if (( ${#pos[@]} == 3 )) && [[ ${pos[0]} == config && ${pos[1]} == set && $1 != -- ]]; then
+      pos+=("$1"); shift; continue
+    fi
     case $1 in
+      --*=*)         set -- "${1%%=*}" "${1#*=}" "${@:2}" ;;
       -s|--source)   need_val "$@"; FILTER_SOURCES+=("$2"); shift 2 ;;
       -p|--path)     need_val "$@"; PATHS+=("$2"); shift 2 ;;
       -f|--filter)   need_val "$@"; FILTERS+=("$2"); shift 2 ;;
