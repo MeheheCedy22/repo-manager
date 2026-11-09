@@ -17,14 +17,15 @@
 # Exit codes: 0 ok | 1 fatal error | 2 finished but some repos had errors
 #             3 another instance is running | 64 usage error | 130/143 interrupted
 
+# shellcheck disable=SC2016  # jq filters are intentionally single-quoted
+# shellcheck disable=SC2329  # on_err/cleanup are invoked through trap
+
 if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ] ||
    { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
   echo "repo-manager: bash >= 4.4 is required (found: ${BASH_VERSION:-not bash}). macOS: brew install bash" >&2
   exit 1
 fi
 
-# shellcheck disable=SC2016  # jq filters are intentionally single-quoted
-# shellcheck disable=SC2329  # on_err/cleanup are invoked through trap
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
@@ -703,7 +704,7 @@ w_block_reason() { # worktree path -> prints why we must not touch it (nothing i
 }
 
 w_fetch() {
-  local attempt reason
+  local reason
   if (( ${#W_REMOTES[@]} == 0 )); then w_event info "" fetch "no remotes configured"; return 0; fi
   if (( DRY_RUN )); then
     w_event plan "" fetch "would fetch ${#W_REMOTES[@]} remote(s): ${W_REMOTES[*]}"
