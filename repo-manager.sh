@@ -47,13 +47,13 @@ readonly DEF_TIMEOUT=120
 readonly DEF_SSH_OPTS='-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'
 readonly DEF_PRUNE='["node_modules",".cache",".venv","venv",".tox","__pycache__",".gradle",".npm",".cargo"]'
 
-fullpath() { # path [base dir, default $PWD] -> absolute path. Existing parts are resolved physically; the rest may not exist yet
-  local p=$1 base=${2:-$PWD} tail="" part
+fullpath() { # path -> absolute path. Existing parts are resolved physically; the rest may not exist yet
+  local p=$1 tail="" part
   local -a parts=()
   # shortcut: ~otheruser/ is treated as a relative path, expand it here if anyone needs it
   # shellcheck disable=SC2088  # literal "~" typed by the user (quoted), expand it ourselves
   if [[ $p == "~" || $p == "~/"* ]]; then p=${HOME:-}${p#\~}; fi
-  if [[ $p != /* ]]; then p=$base/$p; fi # absolute from here on, so cd cannot be redirected by CDPATH
+  if [[ $p != /* ]]; then p=$PWD/$p; fi # absolute from here on, so cd cannot be redirected by CDPATH
   while [[ ! -d $p ]]; do
     tail=${p##*/}/$tail
     p=${p%/*}
@@ -72,8 +72,9 @@ fullpath() { # path [base dir, default $PWD] -> absolute path. Existing parts ar
   printf '%s' "${p:-/}"
 }
 
-APP_DIR=$(fullpath "${REPO_MANAGER_HOME:-${HOME:-}/.repo-manager}") || { echo "repo-manager: cannot resolve the app directory" >&2; exit 1; }
+APP_DIR=${REPO_MANAGER_HOME:-${HOME:-}/.repo-manager}
 if [[ $APP_DIR == "/.repo-manager" ]]; then echo "repo-manager: HOME is not set" >&2; exit 1; fi
+if [[ $APP_DIR != /* ]]; then APP_DIR=$(fullpath "$APP_DIR") || { echo "repo-manager: cannot resolve the app directory" >&2; exit 1; }; fi
 CONFIG_FILE=$APP_DIR/config.json
 STATE_FILE=$APP_DIR/state.json
 LOG_DIR=$APP_DIR/logs
@@ -172,7 +173,7 @@ $PROG $VERSION - manage many git repositories at once (any git platform, SSH fri
 
 USAGE
   $PROG [options] <command> [args]
-  $PROG                       interactive menu (when run in a terminal)
+  $PROG                       interactive menu (when run in a terminal; uses fzf if installed)
 
 REPOSITORY COMMANDS (act on every branch of every discovered repository)
   fetch      git fetch --all --prune; report branches that have updates
@@ -240,9 +241,9 @@ confirm() {
   [[ $a =~ ^[Yy] ]]
 }
 
-abspath() { # path [base dir] -> physical absolute path of an existing directory
+abspath() { # physical absolute path of an existing directory
   local p
-  p=$(fullpath "$1" "${2:-}") || return 1
+  p=$(fullpath "$1") || return 1
   if [[ ! -d $p ]]; then return 1; fi
   printf '%s' "$p"
 }
@@ -413,10 +414,10 @@ load_config() {
 
   mapfile -t PRUNE_DIRS < <(jq -r --argjson d "$DEF_PRUNE" '(.settings.pruneDirs // $d) | .[]' "$CONFIG_FILE")
   mapfile -t EXCLUSIONS < <(jq -r '(.exclusions // []) | .[] | select(type == "string" and length > 0)' "$CONFIG_FILE")
-  for i in "${!EXCLUSIONS[@]}"; do # hand-edited relative paths count from the config's own directory
+  for i in "${!EXCLUSIONS[@]}"; do # hand-edited paths, which could never match while relative
     # shellcheck disable=SC2088  # matching a literal "~", not expanding it
     case ${EXCLUSIONS[i]} in
-      ./*|../*|"~"|"~/"*) EXCLUSIONS[i]=$(fullpath "${EXCLUSIONS[i]}" "$APP_DIR") ;;
+      ./*|../*|"~"|"~/"*) EXCLUSIONS[i]=$(fullpath "${EXCLUSIONS[i]}") ;;
     esac
   done
   mapfile -t SRC_LINES < <(jq -r '(.sources // []) | .[]
@@ -505,7 +506,7 @@ discover_repos() {
   local -a cands=() fargs=()
   for entry in "${ROOTS[@]}"; do
     IFS=$'\t' read -r rname rpath rdepth <<<"$entry"
-    if ! rpath=$(abspath "$rpath" "$APP_DIR"); then warn "source '$rname': directory not found: ${entry#*$'\t'}"; continue; fi
+    if ! rpath=$(abspath "$rpath"); then warn "source '$rname': directory not found: ${entry#*$'\t'}"; continue; fi
     fargs=("$rpath" -mindepth 1 -maxdepth $((rdepth + 1)))
     if (( ${#PRUNE_DIRS[@]} )); then
       fargs+=('(')
@@ -1247,7 +1248,7 @@ cmd_source() {
       printf '%s%-14s %-8s %-6s %s%s\n' "$C_BLD" NAME ENABLED DEPTH PATH "$C_RST"
       while IFS=$'\t' read -r n p d e; do
         ex=""
-        if full=$(abspath "$p" "$APP_DIR"); then p=$full; else ex=" ${C_RED}(missing)${C_RST}"; fi
+        if full=$(abspath "$p"); then p=$full; else ex=" ${C_RED}(missing)${C_RST}"; fi
         printf '%-14s %-8s %-6s %s%s\n' "$n" "$e" "${d/null/default}" "$p" "$ex"
       done < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
       ;;
@@ -1303,39 +1304,184 @@ cmd_config() {
 }
 
 # ------------------------------------------------------------------ interactive menu
-menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
-menu_item() { printf '   %s%s%s  %-13s%s%s%s\n' "$C_CYN" "$1" "$C_RST" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
+# key|label|description, shared by the printed menu and the fzf menu. Key "-" is a heading (printed menu only).
+MENU_ITEMS=(
+  "-|Repositories|"
+  "1|Fetch|download updates from all remotes"
+  "2|Pull|fast-forward branches that are behind"
+  "3|Push|send branches that are ahead"
+  "4|Sync|fetch, pull and push in one pass"
+  "5|Status|uncommitted changes, ahead, behind"
+  "6|Last commit|newest commit per repository"
+  "7|Report|last saved state, no git calls"
+  "8|List|discovered repositories"
+  "-|Sources|"
+  "9|Show sources|names, paths and depth"
+  "s|Select sources|choose which ones to run on"
+  "a|Add source|add a directory to scan"
+  "-|Options|"
+  "d|Dry run|turn on or off"
+  "0|Exit|"
+)
+MENU_KEY=""
+FZF_OK=0
 
-menu_draw() {
-  local rule n
-  load_config
-  n=$(jq '[.sources[] | select(.enabled != false)] | length' "$CONFIG_FILE")
+menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
+menu_item() { printf '   %s%s%s  %-16s%s%s%s\n' "$C_CYN" "$1" "$C_RST" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
+menu_repos() { menu_head "$2"; CMD=$1; cmd_repos; } # command, title
+
+menu_status() { # plain text: what the next command runs on, and whether it is a dry run
+  local on line n=0
+  if (( ${#PATHS[@]} )); then
+    printf -v on '%s, ' "${PATHS[@]}"
+    on="Path: ${on%, }"
+  elif (( ${#FILTER_SOURCES[@]} )); then
+    printf -v on '%s, ' "${FILTER_SOURCES[@]}"
+    on="Sources: ${on%, }"
+  elif (( ${#SRC_LINES[@]} == 0 )); then
+    on="No sources yet: press a to add one"
+  else
+    for line in "${SRC_LINES[@]}"; do
+      if [[ $line == *$'\t'true ]]; then n=$((n + 1)); fi
+    done
+    on="Sources: all enabled ($n)"
+  fi
+  printf '%s  %s  Dry run: %s' "$on" "$SEP" "$( ((DRY_RUN)) && echo on || echo off )"
+}
+
+menu_status_line() {
+  local col=$C_DIM
+  if (( DRY_RUN )) || (( ${#SRC_LINES[@]} == 0 )); then col=$C_YEL; fi
+  printf '  %s%s%s\n' "$col" "$(menu_status)" "$C_RST"
+}
+
+menu_print() { # the full menu, when fzf is not usable
+  local item k l h rule
   printf -v rule '%*s' 52 ''
   printf '\n  %s%sRepo Manager%s %s%s%s\n' "$C_BLD" "$C_CYN" "$C_RST" "$C_DIM" "$VERSION" "$C_RST"
   printf '  %s%s%s\n' "$C_DIM" "${rule// /$SYM_RULE}" "$C_RST"
-  if (( n == 0 )); then
-    printf '  %sNo sources yet: press a to add one.%s\n' "$C_YEL" "$C_RST"
-  else
-    printf '  Sources enabled: %s\n' "$n"
-  fi
-  if (( DRY_RUN )); then printf '  %sDry run is on: nothing will be changed.%s\n' "$C_YEL" "$C_RST"; fi
-
-  menu_head "Repositories"
-  menu_item 1 "Fetch" "download updates from all remotes"
-  menu_item 2 "Pull" "fast-forward branches that are behind"
-  menu_item 3 "Push" "send branches that are ahead"
-  menu_item 4 "Sync" "fetch, pull and push in one pass"
-  menu_item 5 "Status" "uncommitted changes, ahead, behind"
-  menu_item 6 "Last commit" "newest commit per repository"
-  menu_item 7 "Report" "last saved state, no git calls"
-  menu_item 8 "List" "discovered repositories"
-  menu_head "Sources"
-  menu_item 9 "Show sources"
-  menu_item a "Add source"
-  menu_head "Options"
-  menu_item d "Dry run" "$( ((DRY_RUN)) && echo on || echo off )"
-  menu_item 0 "Exit"
+  menu_status_line
+  for item in "${MENU_ITEMS[@]}"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == - ]]; then menu_head "$l"; else menu_item "$k" "$l" "$h"; fi
+  done
   echo
+}
+
+menu_hint_row() { # key label key label ...
+  printf ' '
+  while (( $# )); do
+    printf ' %s%s%s %s%s%s ' "$C_CYN" "$1" "$C_RST" "$C_DIM" "$2" "$C_RST"
+    shift 2
+  done
+  echo
+}
+
+menu_hints() { # short enough that the output of the last command stays on screen
+  echo
+  menu_status_line
+  menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list
+  menu_hint_row 9 sources s select a add d "dry run" Enter menu 0 exit
+}
+
+menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
+  local rest
+  read -rs -n 1000 -t 0.01 rest || true # forget keys pressed while the last command ran
+  read -rs -n 1 -p "  $C_CYN$SYM_PROMPT$C_RST " MENU_KEY || return 1
+  read -rs -n 8 -t 0.01 rest || true # rest of a multi-byte key: arrows, accented letters
+  if [[ $MENU_KEY == [[:print:]] ]]; then printf '%s' "$MENU_KEY"; fi
+  echo
+}
+
+fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected options, including the user's own
+  local rc=0
+  if [[ ${TERM:-dumb} == dumb ]] || ! command -v fzf >/dev/null 2>&1; then return 1; fi
+  fzf --no-input --filter=x </dev/null >/dev/null 2>&1 || rc=$?
+  (( rc != 2 ))
+}
+
+menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
+  local item k l h input="" keys="" out rc=0
+  for item in "${MENU_ITEMS[@]}"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == - ]]; then continue; fi
+    printf -v input '%s%s  %-16s%s\n' "$input" "$k" "$l" "$h"
+    keys+=$k,
+  done
+  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle \
+          --header="Repo Manager $VERSION"$'\n'"$(menu_status)" --expect="${keys}q" <<<"${input%$'\n'}") || rc=$?
+  case $rc in
+    0) ;;
+    1|130) MENU_KEY=none; return 0 ;;
+    *) FZF_OK=0; return 1 ;;
+  esac
+  k=${out%%$'\n'*}
+  item=${out#*$'\n'}
+  MENU_KEY=${k:-${item%% *}}
+}
+
+# The pickers read names, paths, on and marked, and fill chosen, from menu_select_sources.
+menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
+  local i input="" bind="" out rc=0 line
+  for i in "${!names[@]}"; do
+    printf -v input '%s%s\t%-16s %s%s\n' "$input" "$i" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    if [[ -n ${marked[$i]:-} ]]; then bind+="pos($((i + 1)))+select+"; fi
+  done
+  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --multi --no-preview --cycle \
+          --delimiter=$'\t' --with-nth=2.. --bind="load:${bind}pos(1)" --bind=ctrl-a:toggle-all \
+          --header="Select sources  $SEP  Tab toggles  $SEP  Ctrl-A all  $SEP  Enter confirms  $SEP  Esc cancels" <<<"${input%$'\n'}") || rc=$?
+  case $rc in
+    0) ;;
+    1|130) return 1 ;;
+    *) FZF_OK=0; return 2 ;;
+  esac
+  while IFS= read -r line; do chosen[${line%%$'\t'*}]=1; done <<<"$out"
+}
+
+menu_pick_text() { # 0 = picked, 1 = cancelled
+  local i n reply mark
+  menu_head "Select sources"
+  for i in "${!names[@]}"; do
+    mark=' '
+    if [[ -n ${marked[$i]:-} ]]; then mark=x; fi
+    printf '   %s%2s%s  [%s]  %-16s %s%s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+  done
+  printf '\n  %sNumbers separated by spaces, a = all enabled, empty = keep.%s\n' "$C_DIM" "$C_RST"
+  read -r -p "  $C_CYN$SYM_PROMPT$C_RST " reply || return 1
+  if [[ -z $reply ]]; then return 1; fi
+  if [[ ${reply,,} == a ]]; then
+    for i in "${!names[@]}"; do
+      if [[ ${on[$i]} == true ]]; then chosen[$i]=1; fi
+    done
+    return 0
+  fi
+  for n in ${reply//,/ }; do
+    if ! is_uint "$n" || ! in_range "$((10#$n))" 1 "${#names[@]}"; then err "no such number: $n"; return 1; fi
+    chosen[$((10#$n - 1))]=1
+  done
+}
+
+menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means all enabled sources
+  local line name path depth enabled s i rc=0 same=1
+  local -a names=() paths=() on=() picked=()
+  local -A current=() marked=() chosen=()
+  if (( ${#PATHS[@]} )); then note "--path is in use, so sources do not apply."; return 0; fi
+  if (( ${#SRC_LINES[@]} == 0 )); then note "No sources yet: press a to add one."; return 0; fi
+  for s in "${FILTER_SOURCES[@]}"; do current[$s]=1; done
+  for line in "${SRC_LINES[@]}"; do
+    IFS=$'\t' read -r name path depth enabled <<<"$line"
+    if [[ -n ${current[$name]:-} ]] || { (( ${#FILTER_SOURCES[@]} == 0 )) && [[ $enabled == true ]]; }; then marked[${#names[@]}]=1; fi
+    names+=("$name") paths+=("$path") on+=("$enabled")
+  done
+  if (( FZF_OK )); then menu_pick_fzf || rc=$?; else rc=2; fi
+  if (( rc == 2 )); then rc=0; menu_pick_text || rc=$?; fi
+  if (( rc )); then return 0; fi
+  for i in "${!names[@]}"; do
+    if [[ -n ${chosen[$i]:-} ]]; then picked+=("${names[$i]}"); fi
+    if [[ -n ${chosen[$i]:-} && ${on[$i]} != true || -z ${chosen[$i]:-} && ${on[$i]} == true ]]; then same=0; fi
+  done
+  # exactly the enabled sources means no filter, so a source added later is included too
+  if (( same )); then FILTER_SOURCES=(); else FILTER_SOURCES=("${picked[@]}"); fi
 }
 
 menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab completion
@@ -1360,39 +1506,42 @@ menu_add_source() {
     printf '  %sDry run: would add source %s -> %s%s\n' "$C_CYN" "$name" "$abs" "$C_RST"
     return 0
   fi
-  ( source_add_impl "$name" "$abs" "$depth" ) || true # subshell: a rejected name must not close the menu
+  # subshell: a rejected name must not close the menu
+  if ( source_add_impl "$name" "$abs" "$depth" ) && (( ${#FILTER_SOURCES[@]} )); then FILTER_SOURCES+=("$name"); fi
 }
 
 interactive_menu() {
-  local choice pause clear=''
-  if [[ ${TERM:-dumb} != dumb ]]; then clear=$'\e[H\e[2J'; fi
+  local full=1
+  FZF_OK=0
+  if fzf_usable; then FZF_OK=1; fi
   while true; do
-    printf '%s' "$clear"
-    menu_draw
-    read -r -p "  $C_CYN$SYM_PROMPT$C_RST " choice || return 0
-    echo
-    pause=1
-    case ${choice,,} in
-      0|q) return 0 ;;
-      1) CMD=fetch;  cmd_repos ;;
-      2) CMD=pull;   cmd_repos ;;
-      3) CMD=push;   cmd_repos ;;
-      4) CMD=sync;   cmd_repos ;;
-      5) CMD=status; cmd_repos ;;
-      6) CMD=log;    cmd_repos ;;
-      7) cmd_report ;;
-      8) cmd_list ;;
-      9) SUBARGS=(list); cmd_source ;;
+    load_config
+    if (( full && FZF_OK )) && menu_fzf; then
+      :
+    else
+      if (( full )); then menu_print; else menu_hints; fi
+      menu_read_key || return 0
+    fi
+    full=0
+    case ${MENU_KEY,,} in
+      0|q|$'\x04') return 0 ;;
+      "") full=1 ;;
+      1) menu_repos fetch "Fetch" ;;
+      2) menu_repos pull "Pull" ;;
+      3) menu_repos push "Push" ;;
+      4) menu_repos sync "Sync" ;;
+      5) menu_repos status "Status" ;;
+      6) menu_repos log "Last commit" ;;
+      7) menu_head "Report"; cmd_report ;;
+      8) menu_head "List"; cmd_list ;;
+      9) menu_head "Show sources"; SUBARGS=(list); cmd_source ;;
+      s) menu_select_sources ;;
       a) menu_add_source ;;
-      d) DRY_RUN=$((1 - DRY_RUN)); pause=0 ;;
-      "") pause=0 ;;
-      *) warn "invalid choice: $choice" ;;
+      d) DRY_RUN=$((1 - DRY_RUN)) ;;
+      none) ;;
+      *) printf '  %sUnknown key. Enter opens the menu.%s\n' "$C_YEL" "$C_RST" ;;
     esac
     EXIT_CODE=0
-    if (( pause )); then
-      echo
-      read -r -p "  ${C_DIM}Press Enter for the menu${C_RST} " _ || return 0
-    fi
   done
 }
 

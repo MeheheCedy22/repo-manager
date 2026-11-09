@@ -11,7 +11,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Requirements
 
-bash >= 4.4, git >= 2.23 (`%(worktreepath)`), jq >= 1.6, optional `timeout`/`gtimeout`. No other dependencies. Do not add any (no Python, no `column`, no `flock`).
+bash >= 4.4, git >= 2.23 (`%(worktreepath)`), jq >= 1.6, optional `timeout`/`gtimeout`, optional `fzf` >= 0.60 (menu only; everything must keep working without it). No other dependencies. Do not add any (no Python, no `column`, no `flock`).
 
 ## Commands
 
@@ -24,7 +24,7 @@ repo-manager.sh [options] <command>
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive single-column menu, which can also add sources.
+With no command in a terminal it opens an interactive single-column menu, which can also add sources and select which sources to run on (for that session only; nothing is saved, and `-s` preselects). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable, otherwise printed).
 
 Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
@@ -40,6 +40,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 6. Network git calls must never prompt or hang: `GIT_TERMINAL_PROMPT=0`, ssh `BatchMode` options appended to `core.sshCommand` (user's `GIT_SSH_COMMAND`/`GIT_SSH` win), wrapped in `timeout`.
 7. `--dry-run` makes no network calls and writes nothing (no state, no lock, no log, no log rotation). The only exception is first-run setup: creating the app dir and a default or migrated `config.json`.
 8. One writer: mutating commands (`fetch pull push sync`) take the lock dir; only the parent process writes `state.json`.
+9. Never introduce a breaking change; stay backwards compatible. Existing commands, options, menu keys, exit codes, output formats (including `--json` fields), config and state files, and default behaviour must keep working as they did. New behaviour must be additive or opt-in. If something truly cannot be done without breaking compatibility, stop and ask first.
 
 ## Architecture
 
@@ -61,7 +62,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
   "exclusions": [] }
 ```
 
-v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automatically; the old file is kept as `config.json.v1.bak`. An invalid or v1 `state.json` is moved aside and recreated. Keep the schema stable: the PowerShell port must read the same files. Relative paths in a hand-edited `config.json` count from the config's own directory, so results never depend on where the tool is run from.
+v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automatically; the old file is kept as `config.json.v1.bak`. An invalid or v1 `state.json` is moved aside and recreated. Keep the schema stable: the PowerShell port must read the same files. Relative paths in a hand-edited `config.json` resolve against the current directory, as they always have; the tool itself only saves full paths.
 
 ## Conventions and gotchas
 
@@ -76,6 +77,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - A branch being rebased or bisected has an empty `%(worktreepath)` because HEAD is detached, so `w_find_held` reads `head-name` and `BISECT_START` in every worktree. Do not rely on git refusing the update: git 2.25 moves the ref anyway.
 - Convert user paths with `fullpath` (may not exist yet) or `abspath` (must be an existing directory). Never use a bare `cd` on a relative path: with `CDPATH` set it goes elsewhere and prints the directory.
 - Menu prompts use `menu_ask`, which runs `read -e` with `USER_LC_ALL`: under `LC_ALL=C`, readline garbles non-ASCII input. Run anything that can `die` or `usage_err` from the menu in a subshell, or it closes the menu.
+- `fzf` inherits the user's `FZF_DEFAULT_OPTS`, which may contain `--multi`, a height or a preview. Set what each call depends on (`--no-multi`, `--height`, `--no-preview`) and leave the look alone. If `fzf` is missing, too old or rejects its options (exit 2), fall back to the printed menu.
 - shellcheck: the `disable=SC2016` and `SC2329` directives must stay above the first command to count as file-wide.
 - Cleanup: the EXIT trap only acts in the main shell (`BASHPID == MAIN_PID`) and kills the whole process tree of running workers via `kill_tree`.
 
@@ -88,7 +90,7 @@ No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MA
 3. Run `sync -n`, `sync`, `sync -q` (second run must be a no-op), `--json | jq`, lock held (exit 3), stale lock, `-j 8` over ~60 repos (output order must stay sorted), SIGINT (no leftover tmp dir, lock or child processes), v1 config migration.
 4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean, and `bash test-regressions.sh` must pass.
 
-Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). They send keys at typing speed, because keys sent all at once get lost when readline switches terminal modes.
+Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). They send each key once the screen has been quiet, because keys sent all at once get lost when readline switches terminal modes, and the menu deliberately forgets keys pressed while a command runs. A bogus `FZF_DEFAULT_OPTS` forces the fallback menu even where `fzf` is installed.
 
 SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
 

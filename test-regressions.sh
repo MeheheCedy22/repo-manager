@@ -183,65 +183,226 @@ mkdir "$REPO_MANAGER_HOME"
 git init -q "$S/handrepos/r"
 git init -q "$S/handrepos/hidden"
 jq -n '{version: 2, settings: {}, sources: [{name: "rel", path: "../handrepos", enabled: true}, {name: "til", path: "~/rel/other", enabled: true}], exclusions: ["../handrepos/hidden"]}' >"$REPO_MANAGER_HOME/config.json"
-out=$(cd / && run source list 2>&1)
+out=$(cd "$REPO_MANAGER_HOME" && run source list 2>&1)
 check "config: relative shown in full" grep -qF "$S/handrepos" <<<"$out"
 check "config: ~ path not missing"    test "$(grep -c missing <<<"$out")" = 0
-out=$(cd / && run list -s rel 2>/dev/null)
-check "config: relative is from its dir" grep -qF "$S/handrepos/r" <<<"$out"
+out=$(cd "$REPO_MANAGER_HOME" && run list -s rel 2>/dev/null)
+check "config: relative is from the current dir" grep -qF "$S/handrepos/r" <<<"$out"
 check "config: relative exclusion"    test "$(grep -c hidden <<<"$out")" = 0
+out=$(cd / && run source list 2>&1)
+check "config: elsewhere it is missing" grep -q 'rel .*missing' <<<"$out"
 
 cd "$S/rel" || exit 1
 check "relative REPO_MANAGER_HOME"    test "$(REPO_MANAGER_HOME=./relhome run config path)" = "$S/rel/relhome/config.json"
+ln -s "$S/rel/relhome" "$S/rel/linkhome"
+check "absolute REPO_MANAGER_HOME is kept as is" test "$(REPO_MANAGER_HOME=$S/rel/linkhome run config path)" = "$S/rel/linkhome/config.json"
 mkdir reltmp
 TMPDIR=./reltmp run status -p other -d 2 >/dev/null 2>&1
 check "relative TMPDIR"               test $? = 0
 check "relative TMPDIR: cleaned up"   test -z "$(find reltmp -mindepth 1)"
 
 # --- menu: needs a terminal, which python3 provides here; skipped without it
-menu() { # one argument per group of keys, sent at typing speed: keys sent at once get lost when readline switches terminal modes
-  local k
-  for k in "$@"; do
-    printf '%b' "$k"
-    sleep 0.3
-  done | timeout 30 python3 -I -c 'import pty,sys; sys.exit(pty.spawn(sys.argv[1:]) >> 8)' bash "$TOOL" --color never 2>&1
-}
-redrawn() { test "$(grep -c 'Repo Manager' <<<"$1")" -ge 2; } # the menu came back after an error instead of exiting
+# Each argument is one key press, sent once the screen has been quiet. "@text" waits until text appears and "^" waits
+# for the menu prompt: the menu forgets keys pressed before its prompt, so menu keys must not be sent any earlier.
+DRIVER='
+import codecs, fcntl, os, pty, select, struct, sys, termios, time
+cut = sys.argv.index("--")
+keys, cmd = sys.argv[1:cut], sys.argv[cut + 1:]
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
+    os.execvp(cmd[0], cmd)
+seen, last = b"", time.time()
+while True:
+    ready, _, _ = select.select([fd], [], [], 0.05)
+    if ready:
+        try:
+            data = os.read(fd, 65536)
+        except OSError:
+            break
+        if not data:
+            break
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
+        if b"\x1b[6n" in data:
+            os.write(fd, b"\x1b[1;1R")  # fzf asks for the cursor position, as a real terminal would answer
+        seen += data
+        last = time.time()
+    elif keys and keys[0] == "^":
+        if seen.rstrip(b" ").endswith((b"\xe2\x9d\xaf", b">")):
+            keys.pop(0)
+    elif keys and keys[0].startswith("@"):
+        if os.fsencode(keys[0][1:]) in seen:
+            keys.pop(0)
+    elif keys and time.time() - last > 0.25:
+        os.write(fd, codecs.escape_decode(os.fsencode(keys.pop(0)))[0])
+        seen, last = b"", time.time()
+sys.exit(os.waitpid(pid, 0)[1] >> 8)
+'
+MENU_OPTS=()
+menu() { timeout 25 python3 -I -c "$DRIVER" "$@" -- bash "$TOOL" --color never "${MENU_OPTS[@]}" 2>&1; }
+plain_menu() { FZF_DEFAULT_OPTS=--not-an-option menu ^ "$@"; } # fzf rejects this, which forces the built-in menu
+has() { grep -qF -- "$1" <<<"$2"; }
+hasnt() { ! grep -qF -- "$1" <<<"$2"; }
+at_prompt() { has 'Enter menu' "$1"; } # back at the key list, instead of having exited
+items() { grep -cE '^ +[0-9a-z]  ' <<<"$1"; }
+heads() { tr -d '\r' <<<"$2" | grep -cE "^  $1\$"; } # "  Pull" alone on a line: the title printed when a command runs
+status_is() { grep 'Sources:' <<<"$2" | tail -1 | grep -qF -- "$1  "; }
 if command -v python3 >/dev/null; then
-  export REPO_MANAGER_HOME=$S/menuapp
+  export TERM=xterm-256color REPO_MANAGER_HOME=$S/menuapp
   cd "$W" || exit 1
-  out=$(menu '0\n')
+  out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
-  check "menu: one column"              test "$(grep -cE '^ +[0-9a-z]  ' <<<"$out")" = 12
-  check "menu: hints at adding a source" grep -q 'No sources yet' <<<"$out"
-  out=$(menu 'a\n' '../other/code\n' '\n' '\n' '\n' '0\n')
+  check "menu: one column"              test "$(items "$out")" = 13
+  check "menu: hints at adding a source" has 'No sources yet' "$out"
+  out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
-  check "menu: shows the full path"     grep -qF "Full path: $S/rel/other/code" <<<"$out"
-  check "menu: back after adding"       redrawn "$out"
-  menu 'a\n' '../other/co\t' '\n' '\x15tabbed\n' '3\n' '\n' '0\n' >/dev/null
+  check "menu: shows the full path"     has "Full path: $S/rel/other/code" "$out"
+  check "menu: back after adding"       at_prompt "$out"
+  plain_menu a '../other/co\t' '\n' '\x15tabbed\n' '3\n' ^ 0 >/dev/null
   check "menu: Tab completion, own name" test "$(src tabbed)" = "$S/rel/other/code"
   check "menu: depth saved"             test "$(jq '.sources[] | select(.name == "tabbed") | .maxDepth' "$REPO_MANAGER_HOME/config.json")" = 3
   before=$(cksum <"$REPO_MANAGER_HOME/config.json")
-  out=$(menu 'a\n' './does-not-exist\n' '\n' '0\n')
-  check "menu: bad directory is reported" grep -q 'directory does not exist' <<<"$out"
-  check "menu: back after bad directory" redrawn "$out"
-  out=$(menu 'a\n' '../other/code\n' '\n' '\n' '\n' '0\n')
-  check "menu: taken name is reported"  grep -q 'already exists' <<<"$out"
-  check "menu: back after taken name"   redrawn "$out"
-  out=$(menu 'a\n' '../other/code\n' '\x15bad name\n' '\n' '\n' '0\n')
-  check "menu: bad name is reported"    grep -q 'source name may only' <<<"$out"
-  check "menu: back after bad name"     redrawn "$out"
-  out=$(menu 'x\n' '\n' '0\n')
-  check "menu: back after bad choice"   redrawn "$out"
-  menu 'd\n' 'a\n' '../other/dashdir\n' '\n' '\n' '\n' '0\n' >/dev/null
+  out=$(plain_menu a './does-not-exist\n' ^ 0)
+  check "menu: bad directory is reported" has 'directory does not exist' "$out"
+  check "menu: back after bad directory" at_prompt "$out"
+  out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
+  check "menu: taken name is reported"  has 'already exists' "$out"
+  check "menu: back after taken name"   at_prompt "$out"
+  out=$(plain_menu a '../other/code\n' '\x15bad name\n' '\n' ^ 0)
+  check "menu: bad name is reported"    has 'source name may only' "$out"
+  check "menu: back after bad name"     at_prompt "$out"
+  plain_menu d ^ a '../other/dashdir\n' '\n' '\n' ^ 0 >/dev/null
   check "menu: dry run saves nothing"   test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
-  menu 'a\n' '\n' '\n' '0\n' >/dev/null
+  plain_menu a '\n' ^ 0 >/dev/null
   check "menu: empty directory cancels" test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
     mkdir "$W/čast"
-    LC_ALL='' LC_CTYPE='' LANG=C.UTF-8 menu 'a\n' './čast\n' '\n' '\n' '\n' '0\n' >/dev/null
+    LC_ALL='' LC_CTYPE='' LANG=C.UTF-8 plain_menu a './čast\n' '\n' '\n' ^ 0 >/dev/null
     check "menu: non-ASCII path intact"  test "$(jq -r '.sources[-1].path' "$REPO_MANAGER_HOME/config.json")" = "$W/čast"
   else
     echo "skip  non-ASCII menu path (no C.UTF-8 locale)"
+  fi
+
+  # --- no key is needed after a command, and its output stays on screen
+  out=$(plain_menu 5 ^ 0)
+  check "keys: exit status 0 without Enter" test $? = 0
+  check "keys: command ran"             test "$(heads Status "$out")" = 1
+  check "keys: summary is shown"        has ' repos' "$out"
+  check "keys: screen is never cleared" hasnt $'\e[2J' "$out"
+  check "keys: no Press Enter"          hasnt 'Press Enter' "$out"
+  out=$(plain_menu '\n' ^ 0)
+  check "keys: Enter shows the full menu" test "$(items "$out")" = 26
+  out=$(plain_menu d ^ 0)
+  check "keys: d shows dry run on"      has 'Dry run: on' "$out"
+  out=$(plain_menu x ^ 0)
+  check "keys: unknown key is reported" has 'Unknown key' "$out"
+  out=$(plain_menu '\x1b[A' ^ 0)
+  check "keys: arrow key is not a letter" hasnt 'Relative paths start at' "$out"
+  plain_menu q >/dev/null
+  check "keys: q exits"                 test $? = 0
+  plain_menu Q >/dev/null
+  check "keys: Q exits"                 test $? = 0
+  plain_menu '\x04' >/dev/null
+  check "keys: Ctrl-D exits"            test $? = 0
+  TERM=dumb menu ^ 0 >/dev/null
+  check "keys: dumb terminal works"     test $? = 0
+
+  # --- keys pressed while a command runs must not start the next command
+  export REPO_MANAGER_HOME=$S/hangapp
+  git init -q "$S/hangsrc/h"
+  git -C "$S/hangsrc/h" remote add origin ssh://example.invalid/x.git
+  run source add h "$S/hangsrc" >/dev/null 2>&1
+  out=$(GIT_SSH_COMMAND='sleep 1 #' plain_menu 1 2 ^ 0)
+  check "keys: fetch ran"               test "$(heads Fetch "$out")" = 1
+  check "keys: early key was forgotten" test "$(heads Pull "$out")" = 0
+
+  # --- select sources, built-in picker
+  export REPO_MANAGER_HOME=$S/pickapp
+  for n in a b c; do
+    git init -q "$S/pick/$n/r$n"
+    run source add "$n" "$S/pick/$n" >/dev/null 2>&1
+  done
+  run source disable c >/dev/null 2>&1
+  before=$(cksum <"$REPO_MANAGER_HOME/config.json")
+  out=$(plain_menu 0)
+  check "select: starts with all enabled" status_is 'all enabled (2)' "$out"
+  out=$(plain_menu s '2\n' ^ 8 ^ 0)
+  check "select: one source"            status_is 'Sources: b' "$out"
+  check "select: it runs on that source" has /pick/b/rb "$out"
+  check "select: not on the others"     hasnt /pick/a/ra "$out"
+  out=$(plain_menu s '1 3\n' ^ 8 ^ 0)
+  check "select: several, even disabled" status_is 'Sources: a, c' "$out"
+  check "select: runs on the first"     has /pick/a/ra "$out"
+  check "select: runs on the second"    has /pick/c/rc "$out"
+  check "select: not on the rest"       hasnt /pick/b/rb "$out"
+  out=$(plain_menu s '1,2\n' ^ 0)
+  check "select: all enabled means no filter" status_is 'all enabled (2)' "$out"
+  out=$(plain_menu s '2\n' ^ s 'a\n' ^ 0)
+  check "select: a resets to all"       status_is 'all enabled (2)' "$out"
+  out=$(plain_menu s '2\n' ^ s 'x\n' ^ 0)
+  check "select: bad number is reported" has 'no such number' "$out"
+  check "select: bad number keeps it"   status_is 'Sources: b' "$out"
+  out=$(plain_menu s '2\n' ^ s '\n' ^ 0)
+  check "select: empty keeps it"        status_is 'Sources: b' "$out"
+  check "select: current one is marked" has '[x]  b' "$out"
+  check "select: others are not marked" has '[ ]  a' "$out"
+  check "select: nothing is saved"      test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+  MENU_OPTS=(-s b)
+  out=$(plain_menu 0)
+  MENU_OPTS=()
+  check "select: -s preselects"         status_is 'Sources: b' "$out"
+  mkdir "$S/pick/d"
+  out=$(plain_menu s '2\n' ^ a "$S/pick/d\n" '\n' '\n' ^ 0)
+  check "select: a new source joins it" status_is 'Sources: b, d' "$out"
+
+  # --- every existing menu key still does what it did
+  out=$(plain_menu 1 ^ 2 ^ 3 ^ 4 ^ 5 ^ 6 ^ 7 ^ 8 ^ 9 ^ 0)
+  for title in Fetch Pull Push Sync Status 'Last commit' Report List 'Show sources'; do
+    check "keys: still there: $title"   test "$(heads "$title" "$out")" = 1
+  done
+
+  # --- fzf that passes the check but then fails: fall back instead of stopping
+  mkdir "$S/fakebin"
+  printf '#!/bin/sh\ncase "$*" in *--filter*) exit 1 ;; esac\nexit 3\n' >"$S/fakebin/fzf"
+  chmod +x "$S/fakebin/fzf"
+  out=$(PATH=$S/fakebin:$PATH menu 0)
+  check "fzf fails: exit 0"             test $? = 0
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 13
+
+  # --- real fzf, with options like the ones people set globally
+  MY_FZF='--style full --height 75% --layout reverse --multi --border'
+  if command -v fzf >/dev/null && { rc=0; FZF_DEFAULT_OPTS=$MY_FZF fzf --no-input --filter=x </dev/null >/dev/null 2>&1 || rc=$?; (( rc != 2 )); }; then
+    fzf_menu() { FZF_DEFAULT_OPTS=$MY_FZF menu '@Repo Manager' "$@"; }
+    export REPO_MANAGER_HOME=$S/fzfapp
+    for n in a b c; do run source add "$n" "$S/pick/$n" >/dev/null 2>&1; done
+    run source disable c >/dev/null 2>&1
+    before=$(cksum <"$REPO_MANAGER_HOME/config.json")
+    out=$(fzf_menu 5 ^ 0)
+    check "fzf: exit 0"                  test $? = 0
+    check "fzf: number key runs at once" test "$(heads Status "$out")" = 1
+    out=$(fzf_menu '\x1b[B' '\r' ^ 0)
+    check "fzf: arrow and Enter pick"    test "$(heads Pull "$out")" = 1
+    out=$(fzf_menu '\x1b' ^ 0)
+    check "fzf: Esc leaves the menu"     at_prompt "$out"
+    check "fzf: Esc runs nothing"        test "$(heads Fetch "$out")" = 0
+    fzf_menu q >/dev/null
+    check "fzf: q exits"                 test $? = 0
+    out=$(fzf_menu d ^ 0)
+    check "fzf: letter keys work"        has 'Dry run: on' "$out"
+    out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' ^ 8 ^ 0)
+    check "fzf: enabled are preselected" status_is 'Sources: a' "$out"
+    check "fzf: runs on the selection"   has /pick/a/ra "$out"
+    check "fzf: not on the others"       hasnt /pick/b/rb "$out"
+    out=$(fzf_menu s '@Select sources' '\t' '\r' ^ '\r' '@Repo Manager' s '@Select sources' '\r' ^ 0)
+    check "fzf: current ones preselected" status_is 'Sources: b' "$out"
+    out=$(fzf_menu s '@Select sources' '\x1b' ^ 0)
+    check "fzf: Esc keeps the selection" status_is 'all enabled (2)' "$out"
+    out=$(fzf_menu s '@Select sources' '\x01' '\r' ^ 0)
+    check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
+    check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+  else
+    echo "skip  fzf menu checks (no usable fzf)"
   fi
 else
   echo "skip  menu checks (no python3)"
