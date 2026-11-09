@@ -1,0 +1,1333 @@
+#!/usr/bin/env bash
+#
+# repo-manager.sh - fetch / pull / push / inspect many local git repositories at once.
+#
+# Platform independent: it only talks to your remotes through plain git (SSH recommended),
+# so GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, Azure DevOps, self-hosted ... all work.
+# It never clones, never creates remote branches, never force-pushes, never merges (fast-forward only).
+#
+# Requirements: bash >= 4.4, git >= 2.23, jq >= 1.6 (timeout/gtimeout recommended)
+#
+# Files (override the directory with $REPO_MANAGER_HOME):
+#   ~/.repo-manager/config.json   sources, exclusions, settings
+#   ~/.repo-manager/state.json    last known per-repo / per-branch state
+#   ~/.repo-manager/logs/         rotated logs (5 newest kept)
+#   ~/.repo-manager/lock/         present while a mutating command runs
+#
+# Exit codes: 0 ok | 1 fatal error | 2 finished but some repos had errors
+#             3 another instance is running | 64 usage error | 130/143 interrupted
+
+if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ] ||
+   { [ "${BASH_VERSINFO[0]}" -eq 4 ] && [ "${BASH_VERSINFO[1]}" -lt 4 ]; }; then
+  echo "repo-manager: bash >= 4.4 is required (found: ${BASH_VERSION:-not bash}). macOS: brew install bash" >&2
+  exit 1
+fi
+
+set -Eeuo pipefail
+shopt -s inherit_errexit extglob
+
+readonly VERSION="2.0.0"
+PROG=${0##*/}
+readonly PROG
+readonly MAIN_PID=$$
+
+# ------------------------------------------------------------------ defaults
+readonly DEF_DEPTH=4
+readonly DEF_JOBS=4
+readonly DEF_TIMEOUT=120
+readonly DEF_SSH_OPTS='-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'
+readonly DEF_PRUNE='["node_modules",".cache",".venv","venv",".tox","__pycache__",".gradle",".npm",".cargo"]'
+
+APP_DIR=${REPO_MANAGER_HOME:-${HOME:-}/.repo-manager}
+if [[ $APP_DIR == "/.repo-manager" ]]; then echo "repo-manager: HOME is not set" >&2; exit 1; fi
+CONFIG_FILE=$APP_DIR/config.json
+STATE_FILE=$APP_DIR/state.json
+LOG_DIR=$APP_DIR/logs
+LOCK_DIR=$APP_DIR/lock
+LOG_FILE=""
+TMP=""
+LOCK_HELD=0
+EXIT_CODE=0
+
+# ------------------------------------------------------------------ options
+CMD=""
+SUBARGS=()
+FILTER_SOURCES=()
+PATHS=()
+FILTERS=()
+PROVIDER_FILTER=""
+OPT_DEPTH=""
+OPT_JOBS=""
+DRY_RUN=0
+JSON=0
+VERBOSE=0
+QUIET=0
+PULL_FETCH=0
+COLOR_MODE=auto
+
+# ------------------------------------------------------------------ settings loaded from config
+DEPTH=$DEF_DEPTH
+JOBS=$DEF_JOBS
+NET_TIMEOUT=$DEF_TIMEOUT
+INCLUDE_NESTED=0
+SSH_OPTS=$DEF_SSH_OPTS
+PRUNE_DIRS=()
+EXCLUSIONS=()
+SRC_LINES=()
+declare -A HOST_PROVIDERS=()
+TIMEOUT_BIN=""
+
+# ------------------------------------------------------------------ UI
+C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST=''
+E_RED='' E_YEL='' E_RST=''
+SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|'
+
+setup_ui() {
+  local lc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
+  lc=${lc,,}
+  if [[ $lc == *utf-8* || $lc == *utf8* ]]; then
+    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·'
+  fi
+  if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
+    if [[ -t 1 || $COLOR_MODE == always ]]; then
+      C_RED=$'\e[31m' C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_CYN=$'\e[36m' C_DIM=$'\e[2m' C_BLD=$'\e[1m' C_RST=$'\e[0m'
+    fi
+    if [[ -t 2 || $COLOR_MODE == always ]]; then
+      E_RED=$'\e[31m' E_YEL=$'\e[33m' E_RST=$'\e[0m'
+    fi
+  fi
+}
+
+log() { # level message
+  local ts
+  printf -v ts '%(%Y-%m-%d %H:%M:%S)T' -1
+  { printf '[%s] [%s] %s\n' "$ts" "$1" "$2" >>"$LOG_FILE"; } 2>/dev/null || true
+}
+err()  { printf '%serror:%s %s\n' "$E_RED" "$E_RST" "$*" >&2; log ERROR "$*"; }
+warn() { printf '%swarning:%s %s\n' "$E_YEL" "$E_RST" "$*" >&2; log WARN "$*"; }
+note() { printf '%s\n' "$*" >&2; log INFO "$*"; }
+die()  { err "$*"; exit 1; }
+usage_err() { err "$*"; echo "Try '$PROG --help'." >&2; exit 64; }
+
+on_err() {
+  local rc=$1 line=$2 cmd=$3
+  err "unexpected failure (exit $rc) at line $line: $cmd"
+}
+
+kill_tree() { # TERM a process and all its descendants (deepest first)
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null || true); do kill_tree "$c"; done
+  kill -TERM "$1" 2>/dev/null || true
+}
+
+cleanup() {
+  local pid
+  if [[ ${BASHPID:-$$} != "$MAIN_PID" ]]; then return 0; fi
+  trap - EXIT
+  for pid in $(jobs -p 2>/dev/null || true); do
+    kill_tree "$pid"
+  done
+  if [[ -n $TMP && -d $TMP ]]; then rm -rf -- "$TMP"; fi
+  release_lock
+}
+
+usage() {
+  cat <<EOF
+$PROG $VERSION - manage many git repositories at once (any git platform, SSH friendly)
+
+USAGE
+  $PROG [options] <command> [args]
+  $PROG                       interactive menu (when run in a terminal)
+
+REPOSITORY COMMANDS (act on every branch of every discovered repository)
+  fetch      git fetch --all --prune; report branches that have updates
+  pull       fast-forward local branches that are behind their upstream (offline unless --fetch)
+  push       push local branches that are ahead of their upstream (never forced, never new branches)
+  sync       fetch + pull + push in one pass
+  status     uncommitted changes and ahead/behind/diverged/gone for each branch (no network)
+  log        last commit per repository
+  list       list discovered repositories
+  report     show the last known state from state.json (no git calls)
+
+CONFIGURATION COMMANDS
+  source add NAME PATH [-d DEPTH]   add a directory that is scanned recursively
+  source remove NAME | list | enable NAME | disable NAME
+  exclude add PATTERN | remove PATTERN | list
+                                    PATTERN = absolute path (also excludes everything below it),
+                                    repo folder name, or glob matched against the absolute path
+  config show | path | set KEY VALUE
+                                    keys: maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
+
+OPTIONS
+  -s, --source NAME     only this configured source (repeatable)
+  -p, --path DIR        scan DIR instead of the configured sources (repeatable, not saved)
+  -f, --filter TEXT     only repositories whose relative path contains TEXT (case-insensitive, globs allowed)
+      --provider NAME   only repositories whose remote is on this provider (github, gitlab, bitbucket, ...)
+  -d, --max-depth N     directory levels to search below each source (0 = the source itself is a repo)
+  -j, --jobs N          parallel jobs (default from config, currently $DEF_JOBS)
+  -n, --dry-run         show what would happen; no network access, nothing is changed
+      --fetch           (pull) run a fetch first
+      --json            machine readable output on stdout
+  -v, --verbose         also show up-to-date branches and informational lines
+  -q, --quiet           only show repositories that need attention
+      --color WHEN      auto | always | never        (NO_COLOR is honoured)
+  -h, --help            this text           --version
+
+SAFETY
+  * pull is --ff-only; diverged branches, dirty working trees and repos in the middle of a
+    merge/rebase/cherry-pick/bisect are skipped and reported, never touched.
+  * branches that are not checked out are fast-forwarded without touching your working tree.
+  * push only sends commits to the branch's existing upstream; no force, no tags, no new branches.
+  * network commands never prompt (BatchMode for ssh, no terminal prompts) and have a timeout.
+  * mutating commands take a lock so two runs cannot overlap.
+
+EXAMPLES
+  $PROG source add work ~/Documents/work/bitbucket
+  $PROG source add personal ~/code -d 3
+  $PROG sync -j 8
+  $PROG status -s personal
+  $PROG pull -n --fetch --json | jq '.repos[].events'
+EOF
+}
+
+# ------------------------------------------------------------------ small helpers
+is_uint() { [[ ${1:-} =~ ^[0-9]+$ ]]; }
+
+need_val() { if (( $# < 2 )); then usage_err "option $1 requires a value"; fi; }
+
+confirm() {
+  local a
+  if [[ ! -t 0 ]]; then return 1; fi
+  read -r -p "$1 [y/N] " a || return 1
+  [[ $a =~ ^[Yy] ]]
+}
+
+abspath() { # physical absolute path of an existing directory
+  local p=$1
+  if [[ $p == "~" || $p == "~/"* ]]; then p=${HOME}${p#\~}; fi
+  if [[ -d $p ]]; then (cd -P -- "$p" 2>/dev/null && pwd -P); else return 1; fi
+}
+
+json_edit() { # file, then jq args (filter last); atomic in-place update
+  local file=$1 tmp
+  shift
+  tmp=$(mktemp "$file.XXXXXX") || die "cannot create temp file next to $file"
+  if jq "$@" "$file" >"$tmp"; then
+    mv -f -- "$tmp" "$file"
+  else
+    rm -f -- "$tmp"
+    die "failed to update $file"
+  fi
+}
+
+# ------------------------------------------------------------------ requirements / setup
+require_tools() {
+  local t v
+  local -a missing=()
+  for t in git jq; do
+    command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+  done
+  if (( ${#missing[@]} )); then die "missing required tool(s): ${missing[*]}"; fi
+
+  v=$(git --version)
+  if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
+    if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 23) )); then
+      die "git >= 2.23 is required (found: $v)"
+    fi
+  fi
+  v=$(jq --version)
+  if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
+    if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 6) )); then
+      die "jq >= 1.6 is required (found: $v)"
+    fi
+  fi
+  if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN=timeout
+  elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN=gtimeout
+  fi
+}
+
+ensure_app_dirs() {
+  mkdir -p -- "$APP_DIR" "$LOG_DIR" || die "cannot create $APP_DIR"
+  chmod 700 -- "$APP_DIR" 2>/dev/null || true
+}
+
+rotate_logs() {
+  local today size=0
+  local -a old=()
+  printf -v today '%(%Y-%m-%d)T' -1
+  LOG_FILE=$LOG_DIR/repoman-$today.log
+  if [[ -f $LOG_FILE ]]; then size=$(wc -c <"$LOG_FILE" 2>/dev/null || echo 0); fi
+  size=${size//[[:space:]]/}
+  if (( size > 10485760 )); then
+    mv -f -- "$LOG_FILE" "${LOG_FILE%.log}-$(date +%H%M%S).log" 2>/dev/null || true
+  fi
+  mapfile -t old < <(ls -1t -- "$LOG_DIR"/repoman-*.log 2>/dev/null | tail -n +6 || true)
+  if (( ${#old[@]} )); then rm -f -- "${old[@]}" 2>/dev/null || true; fi
+}
+
+acquire_lock() { # 0 = acquired, 1 = held by someone else
+  local pid
+  if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+    echo $$ >"$LOCK_DIR/pid"; LOCK_HELD=1; return 0
+  fi
+  pid=$(cat -- "$LOCK_DIR/pid" 2>/dev/null || true)
+  if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
+    err "another $PROG is already running (pid $pid). If that is wrong: rm -rf '$LOCK_DIR'"
+    return 1
+  fi
+  warn "removing stale lock (pid ${pid:-unknown} is gone)"
+  rm -rf -- "$LOCK_DIR"
+  if mkdir -- "$LOCK_DIR" 2>/dev/null; then
+    echo $$ >"$LOCK_DIR/pid"; LOCK_HELD=1; return 0
+  fi
+  err "could not acquire lock $LOCK_DIR"
+  return 1
+}
+
+release_lock() {
+  if (( LOCK_HELD )); then rm -rf -- "$LOCK_DIR" 2>/dev/null || true; LOCK_HELD=0; fi
+}
+
+# ------------------------------------------------------------------ config + state
+default_config() {
+  jq -n --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" \
+        --argjson p "$DEF_PRUNE" --arg s "$DEF_SSH_OPTS" '{
+    version: 2,
+    settings: {
+      maxDepth: $d, jobs: $j, networkTimeoutSeconds: $t, includeNestedRepos: false,
+      sshOptions: $s, pruneDirs: $p, hostProviders: {}
+    },
+    sources: [],
+    exclusions: []
+  }'
+}
+
+migrate_v1_config() {
+  note "Migrating config to v2 (old file kept as $CONFIG_FILE.v1.bak)"
+  cp -p -- "$CONFIG_FILE" "$CONFIG_FILE.v1.bak"
+  json_edit "$CONFIG_FILE" --argjson d "$(default_config)" '
+    def lst: if . == null then [] elif type == "array" then . else [.] end;
+    . as $old
+    | $d
+    | .sources = (
+        [ ($old.BaseDirs | lst)[] | select(type == "string" and length > 0) ]
+        | map({ name: (split("/") | map(select(length > 0)) | (last // "source") | gsub("[^A-Za-z0-9._-]"; "_")),
+                path: ., enabled: true })
+        | reduce .[] as $s ({seen: {}, out: []};
+            ($s.name) as $n | (.seen[$n] // 0) as $c
+            | .seen[$n] = $c + 1
+            | .out += [ $s | .name = (if $c == 0 then $n else "\($n)-\($c + 1)" end) ])
+        | .out)
+    | .exclusions = ($old.ExceptedRepos | lst | map(select(type == "string" and length > 0)) | unique)'
+}
+
+config_ensure() {
+  if [[ ! -e $CONFIG_FILE ]]; then
+    default_config >"$CONFIG_FILE" || die "cannot write $CONFIG_FILE"
+  fi
+  jq -e . "$CONFIG_FILE" >/dev/null 2>&1 || die "config is not valid JSON: $CONFIG_FILE"
+  if jq -e '(.version // 0) < 2' "$CONFIG_FILE" >/dev/null; then migrate_v1_config; fi
+  jq -e '((.settings // {}) | type == "object") and ((.sources // []) | type == "array")
+         and ((.exclusions // []) | type == "array")' "$CONFIG_FILE" >/dev/null 2>&1 ||
+    die "config has an invalid structure (settings/sources/exclusions): $CONFIG_FILE"
+}
+
+state_ensure() {
+  local bak
+  if [[ ! -e $STATE_FILE ]]; then
+    printf '{"version":2,"lastUpdated":null,"repositories":{}}\n' >"$STATE_FILE" || die "cannot write $STATE_FILE"
+    return 0
+  fi
+  if ! jq -e '.version == 2 and (.repositories | type == "object")' "$STATE_FILE" >/dev/null 2>&1; then
+    bak=$STATE_FILE.bak-$(date +%Y%m%d%H%M%S)
+    mv -f -- "$STATE_FILE" "$bak"
+    warn "state file was invalid or from an older version; moved to $bak, starting fresh"
+    printf '{"version":2,"lastUpdated":null,"repositories":{}}\n' >"$STATE_FILE" || die "cannot write $STATE_FILE"
+  fi
+}
+
+load_config() {
+  local -a v=()
+  local h p
+  config_ensure
+  mapfile -t v < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" '
+    (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
+                          (.includeNestedRepos // false), (.sshOptions // $s) ] | .[] | tostring' "$CONFIG_FILE")
+  DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
+  is_uint "$DEPTH" && (( DEPTH <= 20 )) || die "config: settings.maxDepth must be an integer 0-20"
+  is_uint "$JOBS" && (( JOBS >= 1 && JOBS <= 64 )) || die "config: settings.jobs must be an integer 1-64"
+  is_uint "$NET_TIMEOUT" && (( NET_TIMEOUT >= 5 )) || die "config: settings.networkTimeoutSeconds must be an integer >= 5"
+  INCLUDE_NESTED=0
+  if [[ ${v[3]} == true ]]; then INCLUDE_NESTED=1; fi
+
+  if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
+
+  mapfile -t PRUNE_DIRS < <(jq -r --argjson d "$DEF_PRUNE" '(.settings.pruneDirs // $d) | .[]' "$CONFIG_FILE")
+  mapfile -t EXCLUSIONS < <(jq -r '(.exclusions // []) | .[] | select(type == "string" and length > 0)' "$CONFIG_FILE")
+  mapfile -t SRC_LINES < <(jq -r '(.sources // []) | .[]
+      | [ .name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end) ] | @tsv' "$CONFIG_FILE")
+
+  HOST_PROVIDERS=()
+  while IFS=$'\t' read -r h p; do
+    if [[ -n $h ]]; then HOST_PROVIDERS[${h,,}]=$p; fi
+  done < <(jq -r '(.settings.hostProviders // {}) | to_entries[] | [.key, (.value | tostring)] | @tsv' "$CONFIG_FILE")
+}
+
+# ------------------------------------------------------------------ discovery
+is_excluded() { # absolute repo path
+  local path=$1 e base=${1##*/}
+  for e in "${EXCLUSIONS[@]}"; do
+    if [[ $path == "$e" || $base == "$e" || $path == "$e"/* ]]; then return 0; fi
+    # shellcheck disable=SC2053  # glob match against the pattern on purpose
+    if [[ $path == $e ]]; then return 0; fi
+  done
+  return 1
+}
+
+matches_filter() { # relative path
+  local lr=${1,,} f
+  if (( ${#FILTERS[@]} == 0 )); then return 0; fi
+  for f in "${FILTERS[@]}"; do
+    # shellcheck disable=SC2053
+    if [[ $lr == *${f,,}* ]]; then return 0; fi
+  done
+  return 1
+}
+
+ROOTS=()
+resolve_roots() {
+  ROOTS=()
+  local p abs line name path depth enabled s found=0
+  local -A want=()
+  if (( ${#PATHS[@]} )); then
+    for p in "${PATHS[@]}"; do
+      if ! abs=$(abspath "$p"); then err "path does not exist or is not a directory: $p"; return 1; fi
+      ROOTS+=("(cli)"$'\t'"$abs"$'\t'"${OPT_DEPTH:-$DEPTH}")
+    done
+    return 0
+  fi
+  for s in "${FILTER_SOURCES[@]}"; do want[$s]=0; done
+  for line in "${SRC_LINES[@]}"; do
+    IFS=$'\t' read -r name path depth enabled <<<"$line"
+    if (( ${#want[@]} )); then
+      if [[ -z ${want[$name]:-} ]]; then continue; fi
+      want[$name]=1
+    elif [[ $enabled != true ]]; then
+      continue
+    fi
+    if [[ $depth == null || -z $depth ]]; then depth=$DEPTH; fi
+    if [[ -n $OPT_DEPTH ]]; then depth=$OPT_DEPTH; fi
+    ROOTS+=("$name"$'\t'"$path"$'\t'"$depth")
+    found=1
+  done
+  for s in "${!want[@]}"; do
+    if [[ ${want[$s]} == 0 ]]; then err "unknown source: $s (see '$PROG source list')"; return 1; fi
+  done
+  if (( ! found )); then
+    if (( ${#SRC_LINES[@]} == 0 )); then
+      err "no sources configured. Add one with: $PROG source add NAME PATH   (or use --path DIR)"
+      if (( ! JSON )) && confirm "Add the current directory ($PWD) as source '${PWD##*/}'?"; then
+        source_add_impl "${PWD##*/}" "$PWD" ""
+        load_config
+        resolve_roots
+        return $?
+      fi
+    else
+      err "no enabled sources match (see '$PROG source list')"
+    fi
+    return 1
+  fi
+  return 0
+}
+
+REPO_PATH=() REPO_SRC=() REPO_REL=()
+EXCLUDED_COUNT=0
+discover_repos() {
+  REPO_PATH=() REPO_SRC=() REPO_REL=()
+  EXCLUDED_COUNT=0
+  local entry rname rpath rdepth first d cand repo gd rel p nested
+  local -A seen=() all=()
+  local -a cands=() fargs=()
+  for entry in "${ROOTS[@]}"; do
+    IFS=$'\t' read -r rname rpath rdepth <<<"$entry"
+    if ! rpath=$(abspath "$rpath"); then warn "source '$rname': directory not found: ${entry#*$'\t'}"; continue; fi
+    fargs=("$rpath" -mindepth 1 -maxdepth $((rdepth + 1)))
+    if (( ${#PRUNE_DIRS[@]} )); then
+      fargs+=('(')
+      first=1
+      for d in "${PRUNE_DIRS[@]}"; do
+        if (( first )); then first=0; else fargs+=(-o); fi
+        fargs+=(-name "$d")
+      done
+      fargs+=(')' -prune -o)
+    fi
+    fargs+=(-name .git -print0 -prune)
+    cands=()
+    mapfile -d '' -t cands < <(find "${fargs[@]}" 2>/dev/null | sort -z || true)
+
+    # pass 1: collect all repo roots (so nesting can be decided independent of order)
+    local -a roots_here=()
+    for cand in "${cands[@]}"; do
+      repo=${cand%/.git}
+      if [[ -z $repo ]]; then continue; fi
+      if [[ -f $cand ]]; then # .git file: linked worktree or submodule
+        gd=$(git -C "$repo" rev-parse --absolute-git-dir 2>/dev/null || true)
+        if [[ $gd =~ /worktrees/[^/]+$ ]]; then continue; fi # linked worktree: its main repo handles it
+      fi
+      all[$repo]=1
+      roots_here+=("$repo")
+    done
+    # pass 2: drop nested / duplicate / excluded
+    for repo in "${roots_here[@]}"; do
+      if [[ -n ${seen[$repo]:-} ]]; then continue; fi
+      nested=0
+      if (( ! INCLUDE_NESTED )); then
+        p=$repo
+        while [[ $p == */* ]]; do
+          p=${p%/*}
+          if [[ -z $p ]]; then break; fi
+          if [[ -n ${all[$p]:-} ]]; then nested=1; break; fi
+        done
+      fi
+      if (( nested )); then continue; fi
+      seen[$repo]=1
+      if [[ $repo == "$rpath" ]]; then rel=${repo##*/}; else rel=${repo#"$rpath"/}; fi
+      if ! matches_filter "$rel"; then continue; fi
+      if is_excluded "$repo"; then EXCLUDED_COUNT=$((EXCLUDED_COUNT + 1)); continue; fi
+      REPO_PATH+=("$repo") REPO_SRC+=("$rname") REPO_REL+=("$rel")
+    done
+  done
+}
+
+# ------------------------------------------------------------------ remote url / provider
+detect_provider() { # host -> provider label
+  local h=${1,,}
+  if [[ -n ${HOST_PROVIDERS[$h]:-} ]]; then printf '%s' "${HOST_PROVIDERS[$h]}"; return 0; fi
+  case $h in
+    "") printf 'none' ;;
+    local) printf 'local' ;;
+    github.com|*.github.com) printf 'github' ;;
+    gitlab.com|*.gitlab.com) printf 'gitlab' ;;
+    bitbucket.org|*.bitbucket.org) printf 'bitbucket' ;;
+    codeberg.org) printf 'codeberg' ;;
+    dev.azure.com|ssh.dev.azure.com|*.visualstudio.com) printf 'azure' ;;
+    git.sr.ht|sr.ht) printf 'sourcehut' ;;
+    *github*) printf 'github' ;;       # ssh aliases such as github-personal
+    *gitlab*) printf 'gitlab' ;;
+    *bitbucket*) printf 'bitbucket' ;;
+    *gitea*|*forgejo*) printf 'gitea' ;;
+    *) printf 'other' ;;
+  esac
+}
+
+parse_remote_url() { # url -> sets W_HOST W_PROTO W_PROVIDER
+  local url=$1 rest
+  W_HOST="" W_PROTO="none"
+  if [[ -z $url ]]; then W_PROVIDER=none; return 0; fi
+  if [[ $url =~ ^(ssh|git\+ssh|ssh\+git)://([^/]*)(/|$) ]]; then
+    W_PROTO=ssh; rest=${BASH_REMATCH[2]}; rest=${rest##*@}; W_HOST=${rest%%:*}
+  elif [[ $url =~ ^(https?)://([^/]*)(/|$) ]]; then
+    W_PROTO=${BASH_REMATCH[1]}; rest=${BASH_REMATCH[2]}; rest=${rest##*@}; W_HOST=${rest%%:*}
+  elif [[ $url =~ ^git://([^/:]*) ]]; then
+    W_PROTO=git; W_HOST=${BASH_REMATCH[1]}
+  elif [[ $url == file://* || $url == /* || $url == ./* || $url == ../* ]]; then
+    W_PROTO=file; W_HOST=local
+  elif [[ $url =~ ^([^@/]+@)?([^:/]+):(.*)$ ]]; then # scp-like: git@host:owner/repo.git
+    W_PROTO=ssh; W_HOST=${BASH_REMATCH[2]}
+  else
+    W_PROTO=unknown
+  fi
+  W_HOST=${W_HOST,,}
+  W_PROVIDER=$(detect_provider "$W_HOST")
+}
+
+# ------------------------------------------------------------------ git network wrapper (worker context)
+NET_OUT="" NET_RC=0
+git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
+  local -a pre=() sshenv=()
+  local base
+  if [[ -n $TIMEOUT_BIN ]]; then pre=("$TIMEOUT_BIN" -k 5 "$NET_TIMEOUT"); fi
+  if [[ -z ${GIT_SSH_COMMAND:-} && -z ${GIT_SSH:-} && -n $SSH_OPTS ]]; then
+    base=$(git -C "$W_PATH" config --get core.sshCommand 2>/dev/null || true)
+    if [[ -z $base ]]; then base=ssh; fi
+    sshenv=(env "GIT_SSH_COMMAND=$base $SSH_OPTS")
+  fi
+  NET_OUT=$("${pre[@]}" "${sshenv[@]}" git -C "$W_PATH" "$@" 2>&1)
+  NET_RC=$?
+}
+
+is_transient() { # rc output
+  local o=$2
+  if (( $1 == 124 || $1 == 137 )); then return 0; fi
+  [[ $o == *"Could not resolve"* || $o == *"timed out"* || $o == *"Connection reset"* ||
+     $o == *"early EOF"* || $o == *"RPC failed"* || $o == *"Temporary failure"* ||
+     $o == *"hung up unexpectedly"* ]]
+}
+
+classify_git_error() { # rc output -> short human reason
+  local rc=$1 o=$2 line
+  if (( rc == 124 || rc == 137 )); then printf 'timed out after %ss' "$NET_TIMEOUT"; return 0; fi
+  case $o in
+    *"Permission denied (publickey"*|*"Permission denied, please try again"*)
+      printf 'SSH authentication failed (is the key loaded in ssh-agent?)' ;;
+    *"Host key verification failed"*)
+      printf 'SSH host key verification failed (connect once manually to trust the host)' ;;
+    *"Could not resolve hostname"*|*"Temporary failure in name resolution"*)
+      printf 'cannot resolve remote host (offline?)' ;;
+    *"Connection timed out"*|*"Connection refused"*|*"Network is unreachable"*|*"No route to host"*|*"Operation timed out"*)
+      printf 'cannot connect to remote' ;;
+    *"terminal prompts disabled"*|*"could not read Username"*|*"Authentication failed"*)
+      printf 'HTTPS authentication required (use an SSH remote or a credential helper)' ;;
+    *"protected branch"*|*"pre-receive hook declined"*|*"GH006"*|*"remote rejected"*)
+      printf 'rejected by remote (protected branch or hook)' ;;
+    *"non-fast-forward"*|*"fetch first"*|*"[rejected]"*)
+      printf 'rejected: remote has commits you do not have (fetch/pull first)' ;;
+    *"Repository not found"*|*"does not appear to be a git repository"*|*"not found"*)
+      printf 'remote repository not found or no access' ;;
+    *)
+      while IFS= read -r line; do
+        line=${line//[$'\t\r']/ }
+        if [[ -n ${line//[[:space:]]/} ]]; then printf '%.200s' "$line"; return 0; fi
+      done <<<"$o"
+      printf 'git exited with status %s' "$rc" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ worker (one per repository, runs in a subshell)
+W_PATH="" W_REL="" W_SOURCE="" W_BR="" W_EV="" W_RO="" W_BODY=""
+W_HOST="" W_PROTO="" W_PROVIDER="" W_REMOTEURL="" W_CUR=""
+W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1
+W_REMOTES=()
+W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
+declare -A W_ONCE=()
+readonly FMT=$'%(refname)\x1f%(upstream)\x1f%(upstream:short)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)\x1f%(upstream:track,nobracket)\x1f%(worktreepath)'
+
+w_event() { # level branch action message ; levels: info out plan act warn error
+  local level=$1 branch=$2 action=$3 msg=$4 col=''
+  msg=${msg//[$'\t\r\n']/ }
+  printf '%s\t%s\t%s\t%s\n' "$level" "$branch" "$action" "$msg" >>"$W_EV"
+  if [[ $level == info ]] && (( ! VERBOSE )); then return 0; fi
+  case $level in
+    act) col=$C_GRN ;; plan) col=$C_CYN ;; warn) col=$C_YEL ;; error) col=$C_RED ;; info) col=$C_DIM ;;
+  esac
+  if [[ -n $branch ]]; then
+    printf '    %-24s %s%s%s\n' "$branch" "$col" "$msg" "$C_RST" >>"$W_BODY"
+  else
+    printf '    %s%s%s\n' "$col" "$msg" "$C_RST" >>"$W_BODY"
+  fi
+}
+
+w_event_once() { # key level branch action message
+  local key=$1
+  shift
+  if [[ -n ${W_ONCE[$key]:-} ]]; then return 0; fi
+  W_ONCE[$key]=1
+  w_event "$@"
+}
+
+w_init() {
+  local out r first="" url=""
+  if ! out=$(git -C "$W_PATH" rev-parse --absolute-git-dir 2>&1); then
+    W_VALID=false
+    w_event error "" init "not a usable git repository: ${out%%$'\n'*}"
+    return 1
+  fi
+  W_CUR=$(git -C "$W_PATH" symbolic-ref --short -q HEAD 2>/dev/null) || W_CUR="(detached)"
+  mapfile -t W_REMOTES < <(git -C "$W_PATH" remote 2>/dev/null)
+  for r in "${W_REMOTES[@]}"; do
+    if [[ -z $first ]]; then first=$r; fi
+    if [[ $r == origin ]]; then first=origin; break; fi
+  done
+  if [[ -n $first ]]; then url=$(git -C "$W_PATH" remote get-url "$first" 2>/dev/null || true); fi
+  W_REMOTEURL=$url
+  parse_remote_url "$url"
+  return 0
+}
+
+w_snapshot() { # fills the W_* branch arrays from refs/heads
+  W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
+  local out ref up ups remote rref track wt ahead behind gone
+  local re_a='ahead ([0-9]+)' re_b='behind ([0-9]+)'
+  if ! out=$(git -C "$W_PATH" for-each-ref --format="$FMT" refs/heads 2>&1); then
+    w_event error "" snapshot "cannot read branches: ${out%%$'\n'*}"
+    return 1
+  fi
+  : >"$W_BR"
+  if [[ -z $out ]]; then return 0; fi
+  while IFS=$'\x1f' read -r ref up ups remote rref track wt; do
+    if [[ -z $ref ]]; then continue; fi
+    ahead=0 behind=0 gone=0
+    if [[ $track == gone ]]; then
+      gone=1
+    else
+      if [[ $track =~ $re_a ]]; then ahead=${BASH_REMATCH[1]}; fi
+      if [[ $track =~ $re_b ]]; then behind=${BASH_REMATCH[1]}; fi
+    fi
+    W_NAME+=("${ref#refs/heads/}") W_UP+=("$up") W_UPS+=("$ups") W_REMOTE+=("$remote") W_RREF+=("$rref")
+    W_AHEAD+=("$ahead") W_BEHIND+=("$behind") W_GONE+=("$gone") W_WT+=("$wt")
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${ref#refs/heads/}" "$ups" "$ahead" "$behind" "$gone" "$wt" >>"$W_BR"
+  done <<<"$out"
+  return 0
+}
+
+w_remote_only() { # remote-tracking branches that have no local branch tracking them
+  : >"$W_RO"
+  local refs r i
+  local -A tracked=()
+  refs=$(git -C "$W_PATH" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null) || return 0
+  for i in "${!W_NAME[@]}"; do
+    if [[ -n ${W_UP[$i]} ]]; then tracked[${W_UP[$i]}]=1; fi
+  done
+  while IFS= read -r r; do
+    if [[ -z $r || $r == refs/remotes/+([^/])/HEAD ]]; then continue; fi
+    if [[ -z ${tracked[$r]:-} ]]; then printf '%s\n' "${r#refs/remotes/}" >>"$W_RO"; fi
+  done <<<"$refs"
+}
+
+w_block_reason() { # worktree path -> prints why we must not touch it (nothing if it is safe)
+  local wt=$1 f p n
+  for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply; do
+    p=$(git -C "$wt" rev-parse --git-path "$f" 2>/dev/null) || continue
+    if [[ $p != /* ]]; then p=$wt/$p; fi
+    if [[ -e $p ]]; then printf 'operation in progress (%s)' "$f"; return 0; fi
+  done
+  n=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null | wc -l)
+  n=${n//[[:space:]]/}
+  if (( n > 0 )); then printf '%s uncommitted change(s)' "$n"; fi
+  return 0
+}
+
+w_fetch() {
+  local attempt reason
+  if (( ${#W_REMOTES[@]} == 0 )); then w_event info "" fetch "no remotes configured"; return 0; fi
+  if (( DRY_RUN )); then
+    w_event plan "" fetch "would fetch ${#W_REMOTES[@]} remote(s): ${W_REMOTES[*]}"
+    return 0
+  fi
+  for attempt in 1 2; do
+    git_net fetch --all --prune --recurse-submodules=no --quiet
+    if (( NET_RC == 0 )); then break; fi
+    if ! is_transient "$NET_RC" "$NET_OUT"; then break; fi
+    sleep 2
+  done
+  if (( NET_RC == 0 )); then
+    W_FETCHED=true
+    w_event info "" fetch "fetched ${#W_REMOTES[@]} remote(s)"
+  else
+    reason=$(classify_git_error "$NET_RC" "$NET_OUT")
+    w_event error "" fetch "fetch failed: $reason"
+  fi
+}
+
+w_report_branches() { # mode: all | problems
+  local mode=$1 i n
+  for i in "${!W_NAME[@]}"; do
+    n=${W_NAME[$i]}
+    if [[ -z ${W_UP[$i]} ]]; then
+      if [[ $mode == all ]]; then w_event info "$n" state "no upstream (local only)"; fi
+    elif (( W_GONE[i] )); then
+      w_event_once "gone:$n" warn "$n" state "upstream no longer exists on the remote (local branch kept)"
+    elif (( W_AHEAD[i] > 0 && W_BEHIND[i] > 0 )); then
+      w_event_once "div:$n" warn "$n" state "diverged ($SYM_UP${W_AHEAD[$i]} $SYM_DN${W_BEHIND[$i]}): needs manual merge/rebase"
+    elif [[ $mode == all ]]; then
+      if (( W_BEHIND[i] > 0 )); then
+        w_event out "$n" state "$SYM_DN${W_BEHIND[$i]} behind ${W_UPS[$i]} (updates available)"
+      elif (( W_AHEAD[i] > 0 )); then
+        w_event out "$n" state "$SYM_UP${W_AHEAD[$i]} ahead of ${W_UPS[$i]} (unpushed)"
+      else
+        w_event info "$n" state "up to date"
+      fi
+    fi
+  done
+}
+
+w_pull() {
+  local i n wt reason out behind
+  for i in "${!W_NAME[@]}"; do
+    n=${W_NAME[$i]} behind=${W_BEHIND[$i]} wt=${W_WT[$i]}
+    if [[ -z ${W_UP[$i]} ]] || (( W_GONE[i] || behind == 0 )); then continue; fi
+    if (( W_AHEAD[i] > 0 )); then
+      w_event_once "div:$n" warn "$n" pull "diverged ($SYM_UP${W_AHEAD[$i]} $SYM_DN$behind): needs manual merge/rebase; skipped"
+      continue
+    fi
+    if [[ -n $wt ]]; then
+      reason=$(w_block_reason "$wt")
+      if [[ -n $reason ]]; then
+        w_event warn "$n" pull "skipped, checked-out worktree has $reason"
+        continue
+      fi
+      if (( DRY_RUN )); then w_event plan "$n" pull "would fast-forward $SYM_DN$behind"; continue; fi
+      if out=$(git -C "$wt" merge --ff-only --quiet "${W_UP[$i]}" 2>&1); then
+        w_event act "$n" pull "fast-forwarded $SYM_DN$behind"
+      else
+        w_event error "$n" pull "fast-forward failed: ${out%%$'\n'*}"
+      fi
+    else # not checked out anywhere: move the ref only, working trees untouched
+      if (( DRY_RUN )); then w_event plan "$n" pull "would fast-forward $SYM_DN$behind"; continue; fi
+      if out=$(git -C "$W_PATH" fetch --quiet --recurse-submodules=no . "${W_UP[$i]}:refs/heads/$n" 2>&1); then
+        w_event act "$n" pull "fast-forwarded $SYM_DN$behind (branch not checked out)"
+      else
+        w_event error "$n" pull "fast-forward failed: ${out%%$'\n'*}"
+      fi
+    fi
+  done
+}
+
+w_push() {
+  local i n remote rref ahead reason
+  for i in "${!W_NAME[@]}"; do
+    n=${W_NAME[$i]} ahead=${W_AHEAD[$i]} remote=${W_REMOTE[$i]} rref=${W_RREF[$i]}
+    if [[ -z ${W_UP[$i]} ]] || (( W_GONE[i] || ahead == 0 )); then continue; fi
+    if (( W_BEHIND[i] > 0 )); then
+      w_event_once "div:$n" warn "$n" push "diverged ($SYM_UP$ahead $SYM_DN${W_BEHIND[$i]}): not pushed"
+      continue
+    fi
+    if [[ -z $remote || $remote == . ]]; then
+      w_event info "$n" push "upstream is a local branch; not pushed"
+      continue
+    fi
+    if (( DRY_RUN )); then w_event plan "$n" push "would push $SYM_UP$ahead to ${W_UPS[$i]}"; continue; fi
+    git_net push --quiet --recurse-submodules=no "$remote" "refs/heads/$n:$rref"
+    if (( NET_RC == 0 )); then
+      w_event act "$n" push "pushed $SYM_UP$ahead to ${W_UPS[$i]}"
+    else
+      reason=$(classify_git_error "$NET_RC" "$NET_OUT")
+      w_event error "$n" push "push failed: $reason"
+    fi
+  done
+}
+
+w_status() {
+  local out line dirty=0 untracked=0 reason
+  if ! out=$(git -C "$W_PATH" status --porcelain 2>&1); then
+    w_event error "" status "git status failed: ${out%%$'\n'*}"
+    return 0
+  fi
+  while IFS= read -r line; do
+    if [[ -z $line ]]; then continue; fi
+    if [[ $line == '??'* ]]; then untracked=$((untracked + 1)); else dirty=$((dirty + 1)); fi
+  done <<<"$out"
+  W_DIRTY=$dirty W_UNTRACKED=$untracked
+  reason=$(w_block_reason "$W_PATH")
+  if [[ $reason == operation* ]]; then w_event warn "" status "$reason"; fi
+  if (( dirty > 0 )); then w_event warn "" status "$dirty uncommitted change(s) on $W_CUR"; fi
+  if (( untracked > 0 )); then w_event info "" status "$untracked untracked file(s)"; fi
+  w_report_branches all
+  if [[ -s $W_RO ]]; then w_event info "" remote-only "$(wc -l <"$W_RO" | tr -d ' ') remote-only branch(es): $(paste -sd' ' "$W_RO")"; fi
+}
+
+w_log() {
+  local out
+  if ! git -C "$W_PATH" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    w_event out "" log "no commits yet"
+    return 0
+  fi
+  if out=$(git -C "$W_PATH" log -1 --date=short --pretty=format:'%h %ad %an: %s' 2>&1); then
+    w_event out "" log "$out"
+  else
+    w_event error "" log "git log failed: ${out%%$'\n'*}"
+  fi
+}
+
+w_finalize() { # writes <idx>.json, <idx>.status, <idx>.out
+  local idx=$1 status=ok sym col meta label
+  if grep -q '^error' "$W_EV"; then status=error
+  elif grep -q '^warn' "$W_EV"; then status=warn
+  elif grep -q '^act' "$W_EV"; then status=changed
+  fi
+  case $status in
+    ok) sym=$SYM_OK col=$C_GRN ;; changed) sym=$SYM_CHG col=$C_CYN ;;
+    warn) sym=$SYM_WARN col=$C_YEL ;; *) sym=$SYM_ERR col=$C_RED ;;
+  esac
+  label=$W_PROVIDER
+  if [[ $label == other ]]; then label=$W_HOST; fi
+  meta=""
+  if [[ $W_VALID == true ]]; then meta="[$label $SEP $W_PROTO $SEP $W_CUR]"; fi
+  {
+    printf '%s%s%s %s%s%s%s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$W_SOURCE/$W_REL" "$C_RST" "${meta:+ $C_DIM}" "$meta" "$C_RST"
+    cat -- "$W_BODY"
+  } >"$TMP/$idx.out"
+  printf '%s' "$status" >"$TMP/$idx.status"
+
+  jq -n --arg path "$W_PATH" --arg name "$W_REL" --arg source "$W_SOURCE" --arg status "$status" \
+        --arg provider "$W_PROVIDER" --arg host "$W_HOST" --arg protocol "$W_PROTO" --arg remote "$W_REMOTEURL" \
+        --arg current "$W_CUR" --argjson fetched "$W_FETCHED" --argjson valid "$W_VALID" \
+        --argjson dirty "$W_DIRTY" --argjson untracked "$W_UNTRACKED" \
+        --rawfile br "$W_BR" --rawfile ev "$W_EV" --rawfile ro "$W_RO" '
+    def rows($s): $s | split("\n") | map(select(length > 0) | split("\t"));
+    { path: $path, name: $name, source: $source, status: $status, valid: $valid,
+      provider: $provider, host: $host, protocol: $protocol, remote: $remote,
+      currentBranch: $current, fetched: $fetched,
+      dirtyFiles: (if $dirty < 0 then null else $dirty end),
+      untrackedFiles: (if $untracked < 0 then null else $untracked end),
+      branches: [ rows($br)[] | { name: .[0], upstream: (if .[1] == "" then null else .[1] end),
+                                  ahead: (.[2] | tonumber), behind: (.[3] | tonumber),
+                                  gone: (.[4] == "1"), worktree: (if .[5] == "" then null else .[5] end) } ],
+      remoteOnly: ($ro | split("\n") | map(select(length > 0))),
+      events: [ rows($ev)[] | { level: .[0], branch: (if .[1] == "" then null else .[1] end), action: .[2], message: .[3] } ] }
+  ' >"$TMP/$idx.json.tmp" && mv -f "$TMP/$idx.json.tmp" "$TMP/$idx.json"
+}
+
+process_repo() { # idx path source rel
+  local idx=$1
+  set +e
+  trap - ERR
+  W_PATH=$2 W_SOURCE=$3 W_REL=$4
+  W_BR=$TMP/$idx.br W_EV=$TMP/$idx.ev W_RO=$TMP/$idx.ro W_BODY=$TMP/$idx.body
+  : >"$W_BR"; : >"$W_EV"; : >"$W_RO"; : >"$W_BODY"
+  W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_ONCE=()
+
+  if ! w_init; then
+    w_finalize "$idx"
+    return 0
+  fi
+  if [[ -n $PROVIDER_FILTER && $W_PROVIDER != "${PROVIDER_FILTER,,}" ]]; then
+    printf 'excluded' >"$TMP/$idx.status"
+    : >"$TMP/$idx.out"
+    jq -n --arg path "$W_PATH" --arg name "$W_REL" --arg source "$W_SOURCE" \
+      '{path: $path, name: $name, source: $source, status: "excluded", valid: true, branches: [], remoteOnly: [], events: [], fetched: false}' \
+      >"$TMP/$idx.json"
+    return 0
+  fi
+
+  case $CMD in
+    fetch)  w_fetch; w_snapshot; w_remote_only; w_report_branches all ;;
+    pull)   if (( PULL_FETCH )); then w_fetch; fi
+            w_snapshot; w_pull; w_snapshot; w_remote_only; w_report_branches problems ;;
+    push)   w_snapshot; w_push; w_snapshot; w_remote_only; w_report_branches problems ;;
+    sync)   w_fetch; w_snapshot; w_pull; w_snapshot; w_push; w_snapshot; w_remote_only; w_report_branches problems ;;
+    status) w_snapshot; w_remote_only; w_status ;;
+    log)    w_snapshot; w_log ;;
+  esac
+  w_finalize "$idx"
+  return 0
+}
+
+synth_crash() { # idx : the worker died without producing a result
+  local idx=$1 msg="worker terminated unexpectedly"
+  if [[ -s $TMP/$idx.err ]]; then msg="$msg: $(head -n1 "$TMP/$idx.err")"; fi
+  printf 'error' >"$TMP/$idx.status"
+  printf '%s%s%s %s\n    %s%s%s\n' "$C_RED" "$SYM_ERR" "$C_RST" "${REPO_SRC[$idx]}/${REPO_REL[$idx]}" "$C_RED" "$msg" "$C_RST" >"$TMP/$idx.out"
+  jq -n --arg path "${REPO_PATH[$idx]}" --arg name "${REPO_REL[$idx]}" --arg source "${REPO_SRC[$idx]}" --arg msg "$msg" \
+    '{path: $path, name: $name, source: $source, status: "error", valid: false, fetched: false, branches: [], remoteOnly: [],
+      events: [{level: "error", branch: null, action: "worker", message: $msg}]}' >"$TMP/$idx.json"
+}
+
+# ------------------------------------------------------------------ orchestration
+NEXT=0
+TOTAL=0
+flush_ready() {
+  local st
+  while (( NEXT < TOTAL )) && [[ -e $TMP/$NEXT.done ]]; do
+    if [[ ! -s $TMP/$NEXT.json ]]; then synth_crash "$NEXT"; fi
+    if (( ! JSON )); then
+      st=$(<"$TMP/$NEXT.status")
+      if [[ $st != excluded ]] && ! { (( QUIET )) && [[ $st == ok || $st == changed ]]; }; then
+        cat -- "$TMP/$NEXT.out"
+      fi
+    fi
+    NEXT=$((NEXT + 1))
+  done
+}
+
+update_state() { # merges $TMP/results.json into state.json
+  local now missing k
+  local -a missing_keys=()
+  now=$(date '+%Y-%m-%d %H:%M:%S')
+  state_ensure
+  json_edit "$STATE_FILE" --slurpfile r "$TMP/results.json" --arg ts "$now" '
+    .version = 2 | .lastUpdated = $ts
+    | reduce ($r[0][] | select(.status != "excluded")) as $x (.;
+        (.repositories[$x.path] // {}) as $o
+        | .repositories[$x.path] =
+            (if $x.valid then {
+               name: $x.name, source: $x.source, provider: $x.provider, host: $x.host, protocol: $x.protocol,
+               remote: $x.remote, currentBranch: $x.currentBranch,
+               lastChecked: $ts,
+               lastFetched: (if $x.fetched then $ts else ($o.lastFetched // null) end),
+               lastStatus: $x.status,
+               needsPull: ([$x.branches[] | select(.behind > 0 and .upstream != null and (.gone | not))] | length > 0),
+               needsPush: ([$x.branches[] | select(.ahead > 0 and .upstream != null and (.gone | not))] | length > 0),
+               branches: ([$x.branches[] | {key: .name, value: {upstream, ahead, behind, gone}}] | from_entries),
+               remoteOnly: $x.remoteOnly
+             } else ($o + {name: $x.name, source: $x.source, lastChecked: $ts, lastStatus: "error"}) end))'
+  # forget repositories that no longer exist on disk
+  while IFS= read -r k; do
+    if [[ ! -e $k/.git ]]; then missing_keys+=("$k"); fi
+  done < <(jq -r '.repositories | keys[]' "$STATE_FILE")
+  if (( ${#missing_keys[@]} )); then
+    missing=$(printf '%s\n' "${missing_keys[@]}" | jq -R . | jq -s .)
+    json_edit "$STATE_FILE" --argjson gone "$missing" 'del(.repositories[$gone[]])'
+  fi
+}
+
+cmd_repos() {
+  local i running=0 total_err
+  local -a files=()
+  load_config
+  if ! resolve_roots; then EXIT_CODE=1; return 0; fi
+  discover_repos
+  TOTAL=${#REPO_PATH[@]}
+
+  if (( TOTAL == 0 )); then
+    if (( JSON )); then
+      jq -n --arg c "$CMD" '{command: $c, summary: {repos: 0}, repos: []}'
+    else
+      note "No repositories found (excluded by config: $EXCLUDED_COUNT). Check '$PROG source list' / '$PROG list'."
+    fi
+    return 0
+  fi
+
+  case $CMD in
+    fetch|pull|push|sync)
+      if (( ! DRY_RUN )) && ! acquire_lock; then EXIT_CODE=3; return 0; fi ;;
+  esac
+
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/repoman.XXXXXX") || die "cannot create temp dir"
+  NEXT=0
+  log INFO "run: cmd=$CMD repos=$TOTAL jobs=$JOBS dry_run=$DRY_RUN"
+  if (( ! JSON )) && (( DRY_RUN )); then printf '%s(dry run: no network access, nothing will be changed)%s\n' "$C_CYN" "$C_RST"; fi
+
+  for ((i = 0; i < TOTAL; i++)); do
+    (
+      process_repo "$i" "${REPO_PATH[$i]}" "${REPO_SRC[$i]}" "${REPO_REL[$i]}" || true
+      : >"$TMP/$i.done"
+    ) </dev/null >/dev/null 2>"$TMP/$i.err" &
+    running=$((running + 1))
+    if (( running >= JOBS )); then
+      wait -n || true
+      running=$((running - 1))
+      flush_ready
+    fi
+  done
+  wait || true
+  for ((i = 0; i < TOTAL; i++)); do
+    if [[ ! -e $TMP/$i.done ]]; then : >"$TMP/$i.done"; fi
+  done
+  flush_ready
+
+  for ((i = 0; i < TOTAL; i++)); do
+    if [[ -s $TMP/$i.err ]]; then log WARN "stderr from ${REPO_PATH[$i]}: $(head -c 500 "$TMP/$i.err" | tr '\n' ' ')"; fi
+    files+=("$TMP/$i.json")
+  done
+  jq -s '.' "${files[@]}" >"$TMP/results.json" || die "could not combine results"
+
+  jq '. as $r | {
+        repos: ([$r[] | select(.status != "excluded")] | length),
+        ok: ([$r[] | select(.status == "ok")] | length),
+        changed: ([$r[] | select(.status == "changed")] | length),
+        warnings: ([$r[] | select(.status == "warn")] | length),
+        errors: ([$r[] | select(.status == "error")] | length),
+        filteredOut: ([$r[] | select(.status == "excluded")] | length),
+        fetched: ([$r[] | select(.fetched)] | length),
+        pulledBranches: ([$r[].events[] | select(.action == "pull" and .level == "act")] | length),
+        pushedBranches: ([$r[].events[] | select(.action == "push" and .level == "act")] | length),
+        plannedActions: ([$r[].events[] | select(.level == "plan")] | length)
+      }' "$TMP/results.json" >"$TMP/summary.json"
+
+  # log everything noteworthy
+  while IFS=$'\t' read -r lvl rpath br act msg; do
+    log "${lvl^^}" "$rpath${br:+ [$br]} $act: $msg"
+  done < <(jq -r '.[] as $r | $r.events[] | select(.level != "info") | [.level, $r.path, (.branch // ""), .action, .message] | @tsv' "$TMP/results.json")
+
+  if (( JSON )); then
+    jq -n --arg command "$CMD" --argjson dryRun "$( ((DRY_RUN)) && echo true || echo false )" \
+          --arg generatedAt "$(date '+%Y-%m-%dT%H:%M:%S%z')" --argjson excl "$EXCLUDED_COUNT" \
+          --slurpfile summary "$TMP/summary.json" --slurpfile repos "$TMP/results.json" '
+      {command: $command, dryRun: $dryRun, generatedAt: $generatedAt, excludedByConfig: $excl,
+       summary: $summary[0], repos: [$repos[0][] | select(.status != "excluded")]}'
+  else
+    local repos ok changed warns errs filt fetched pulled pushed planned
+    IFS=$'\t' read -r repos ok changed warns errs filt fetched pulled pushed planned < <(
+      jq -r '[.repos, .ok, .changed, .warnings, .errors, .filteredOut, .fetched, .pulledBranches, .pushedBranches, .plannedActions] | @tsv' "$TMP/summary.json")
+    printf '\n%s%s repos%s' "$C_BLD" "$repos" "$C_RST"
+    printf ' %s %s ok' "$SEP" "$((ok + changed))"
+    if (( pulled )); then printf ' %s %s%s branch(es) pulled%s' "$SEP" "$C_GRN" "$pulled" "$C_RST"; fi
+    if (( pushed )); then printf ' %s %s%s branch(es) pushed%s' "$SEP" "$C_GRN" "$pushed" "$C_RST"; fi
+    if (( planned )); then printf ' %s %s%s planned action(s)%s' "$SEP" "$C_CYN" "$planned" "$C_RST"; fi
+    if (( warns )); then printf ' %s %s%s with warnings%s' "$SEP" "$C_YEL" "$warns" "$C_RST"; fi
+    if (( errs )); then printf ' %s %s%s with errors%s' "$SEP" "$C_RED" "$errs" "$C_RST"; fi
+    if (( EXCLUDED_COUNT )); then printf ' %s %s excluded by config' "$SEP" "$EXCLUDED_COUNT"; fi
+    printf '\n'
+    if (( errs )); then
+      printf '\n%sErrors:%s\n' "$C_RED" "$C_RST"
+      jq -r '.[] | . as $r | $r.events[] | select(.level == "error")
+             | "  \($r.source)/\($r.name)\(if .branch then " [" + .branch + "]" else "" end): \(.message)"' "$TMP/results.json"
+    fi
+  fi
+
+  case $CMD in
+    fetch|pull|push|sync)
+      if (( ! DRY_RUN )); then update_state; fi ;;
+  esac
+
+  total_err=$(jq -r '.errors' "$TMP/summary.json")
+  if (( total_err > 0 )); then EXIT_CODE=2; fi
+  rm -rf -- "$TMP"; TMP=""
+  release_lock
+  return 0
+}
+
+cmd_list() {
+  local i
+  load_config
+  if ! resolve_roots; then EXIT_CODE=1; return 0; fi
+  discover_repos
+  if (( JSON )); then
+    for ((i = 0; i < ${#REPO_PATH[@]}; i++)); do
+      printf '%s\t%s\t%s\n' "${REPO_SRC[$i]}" "${REPO_REL[$i]}" "${REPO_PATH[$i]}"
+    done | jq -Rn '[inputs | split("\t") | {source: .[0], name: .[1], path: .[2]}]'
+    return 0
+  fi
+  for ((i = 0; i < ${#REPO_PATH[@]}; i++)); do
+    printf '%-14s %s%s\n' "${REPO_SRC[$i]}" "${REPO_PATH[$i]}" ""
+  done
+  note "${#REPO_PATH[@]} repositories (excluded by config: $EXCLUDED_COUNT)"
+}
+
+cmd_report() {
+  local path src name lf nb st
+  local -a keep=()
+  load_config
+  state_ensure
+  while IFS=$'\t' read -r path src name; do
+    if (( ${#FILTER_SOURCES[@]} )); then
+      local ok=0 s
+      for s in "${FILTER_SOURCES[@]}"; do if [[ $s == "$src" ]]; then ok=1; fi; done
+      if (( ! ok )); then continue; fi
+    fi
+    if ! matches_filter "$name"; then continue; fi
+    if is_excluded "$path"; then continue; fi
+    keep+=("$path")
+  done < <(jq -r '.repositories | to_entries[] | [.key, (.value.source // "-"), (.value.name // "-")] | @tsv' "$STATE_FILE")
+
+  if (( JSON )); then
+    local arr
+    if (( ${#keep[@]} )); then arr=$(printf '%s\n' "${keep[@]}" | jq -R . | jq -s .); else arr='[]'; fi
+    jq --argjson keep "$arr" '{lastUpdated, repositories: (.repositories | with_entries(select(.key as $k | $keep | index($k))))}' "$STATE_FILE"
+    return 0
+  fi
+  if (( ${#keep[@]} == 0 )); then note "No state recorded yet. Run '$PROG fetch' first."; return 0; fi
+  local arr
+  arr=$(printf '%s\n' "${keep[@]}" | jq -R . | jq -s .)
+  printf '%s%-9s %-44s %-19s %s%s\n' "$C_BLD" "STATE" "REPOSITORY" "LAST FETCHED" "BRANCHES" "$C_RST"
+  while IFS=$'\t' read -r st name lf nb; do
+    case $st in
+      both) st="pull+push" ;;
+      error) st="error" ;;
+    esac
+    printf '%-9s %-44s %-19s %s\n' "$st" "$name" "$lf" "$nb"
+  done < <(jq -r --argjson keep "$arr" '
+    .repositories | to_entries[] | select(.key as $k | $keep | index($k)) | .value
+    | [ (if .lastStatus == "error" then "error" elif .needsPull and .needsPush then "both"
+         elif .needsPull then "pull" elif .needsPush then "push" else "ok" end),
+        "\(.source)/\(.name)", (.lastFetched // "never"), ((.branches // {}) | length | tostring) ] | @tsv' "$STATE_FILE" | sort -t$'\t' -k2)
+  note "state last updated: $(jq -r '.lastUpdated // "never"' "$STATE_FILE")"
+}
+
+# ------------------------------------------------------------------ configuration commands
+source_add_impl() { # name path depth
+  local name=$1 path=$2 depth=$3 abs
+  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || usage_err "source name may only contain letters, digits, '.', '_' and '-'"
+  abs=$(abspath "$path") || die "directory does not exist: $path"
+  if [[ -n $depth ]]; then
+    is_uint "$depth" && (( depth <= 20 )) || usage_err "--max-depth must be an integer 0-20"
+  fi
+  config_ensure
+  if jq -e --arg n "$name" '.sources | any(.name == $n)' "$CONFIG_FILE" >/dev/null; then
+    die "source '$name' already exists (remove it first)"
+  fi
+  if jq -e --arg p "$abs" '.sources | any(.path == $p)' "$CONFIG_FILE" >/dev/null; then
+    warn "another source already points at $abs"
+  fi
+  json_edit "$CONFIG_FILE" --arg n "$name" --arg p "$abs" --arg d "$depth" \
+    '.sources += [ {name: $n, path: $p, enabled: true} + (if $d == "" then {} else {maxDepth: ($d | tonumber)} end) ]'
+  note "Added source '$name' -> $abs${depth:+ (max depth $depth)}"
+}
+
+cmd_source() {
+  local sub=${SUBARGS[0]:-list} name
+  config_ensure
+  case $sub in
+    add)
+      (( ${#SUBARGS[@]} >= 3 )) || usage_err "usage: $PROG source add NAME PATH [-d DEPTH]"
+      source_add_impl "${SUBARGS[1]}" "${SUBARGS[2]}" "$OPT_DEPTH" ;;
+    remove|rm)
+      name=${SUBARGS[1]:-}; [[ -n $name ]] || usage_err "usage: $PROG source remove NAME"
+      jq -e --arg n "$name" '.sources | any(.name == $n)' "$CONFIG_FILE" >/dev/null || die "no such source: $name"
+      json_edit "$CONFIG_FILE" --arg n "$name" '.sources |= map(select(.name != $n))'
+      note "Removed source '$name' (repositories on disk and state entries are untouched)" ;;
+    enable|disable)
+      name=${SUBARGS[1]:-}; [[ -n $name ]] || usage_err "usage: $PROG source $sub NAME"
+      jq -e --arg n "$name" '.sources | any(.name == $n)' "$CONFIG_FILE" >/dev/null || die "no such source: $name"
+      json_edit "$CONFIG_FILE" --arg n "$name" --argjson e "$([[ $sub == enable ]] && echo true || echo false)" \
+        '.sources |= map(if .name == $n then .enabled = $e else . end)'
+      note "Source '$name' ${sub}d" ;;
+    list|ls)
+      if (( JSON )); then jq '.sources' "$CONFIG_FILE"; return 0; fi
+      local n p d e ex
+      printf '%s%-14s %-8s %-6s %s%s\n' "$C_BLD" NAME ENABLED DEPTH PATH "$C_RST"
+      while IFS=$'\t' read -r n p d e; do
+        ex=""
+        if [[ ! -d $p ]]; then ex=" ${C_RED}(missing)${C_RST}"; fi
+        printf '%-14s %-8s %-6s %s%s\n' "$n" "$e" "${d/null/default}" "$p" "$ex"
+      done < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
+      ;;
+    *) usage_err "unknown 'source' subcommand: $sub" ;;
+  esac
+}
+
+cmd_exclude() {
+  local sub=${SUBARGS[0]:-list} pat=${SUBARGS[1]:-} abs=""
+  config_ensure
+  case $sub in
+    add|remove|rm)
+      [[ -n $pat ]] || usage_err "usage: $PROG exclude $sub PATTERN"
+      if abs=$(abspath "$pat" 2>/dev/null); then :; else abs=""; fi
+      [[ -n $abs ]] || abs=$pat
+      if [[ $sub == add ]]; then
+        json_edit "$CONFIG_FILE" --arg p "$abs" '.exclusions = ((.exclusions // []) + [$p] | unique)'
+        note "Excluded: $abs"
+      else
+        json_edit "$CONFIG_FILE" --arg p "$abs" --arg r "$pat" '.exclusions = ((.exclusions // []) | map(select(. != $p and . != $r)))'
+        note "No longer excluded: $pat"
+      fi ;;
+    list|ls)
+      if (( JSON )); then jq '.exclusions // []' "$CONFIG_FILE"; else jq -r '(.exclusions // [])[]' "$CONFIG_FILE"; fi ;;
+    *) usage_err "unknown 'exclude' subcommand: $sub" ;;
+  esac
+}
+
+cmd_config() {
+  local sub=${SUBARGS[0]:-show} key=${SUBARGS[1]:-} val=${SUBARGS[2]:-}
+  config_ensure
+  case $sub in
+    show) jq . "$CONFIG_FILE" ;;
+    path) printf '%s\n' "$CONFIG_FILE" ;;
+    set)
+      [[ -n $key && ${#SUBARGS[@]} -ge 3 ]] || usage_err "usage: $PROG config set KEY VALUE"
+      case $key in
+        maxDepth)  is_uint "$val" && (( val <= 20 )) || usage_err "maxDepth must be 0-20"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.maxDepth = $v' ;;
+        jobs)      is_uint "$val" && (( val >= 1 && val <= 64 )) || usage_err "jobs must be 1-64"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.jobs = $v' ;;
+        networkTimeoutSeconds)
+                   is_uint "$val" && (( val >= 5 )) || usage_err "networkTimeoutSeconds must be >= 5"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.networkTimeoutSeconds = $v' ;;
+        includeNestedRepos)
+                   [[ $val == true || $val == false ]] || usage_err "includeNestedRepos must be true or false"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.includeNestedRepos = $v' ;;
+        sshOptions) json_edit "$CONFIG_FILE" --arg v "$val" '.settings.sshOptions = $v' ;;
+        *) usage_err "unknown setting: $key" ;;
+      esac
+      note "Set $key = $val" ;;
+    *) usage_err "unknown 'config' subcommand: $sub" ;;
+  esac
+}
+
+# ------------------------------------------------------------------ interactive menu
+interactive_menu() {
+  local choice
+  while true; do
+    printf '\n%s=== Repo Manager ===%s  %s(dry run: %s)%s\n' "$C_BLD" "$C_RST" "$C_DIM" "$( ((DRY_RUN)) && echo on || echo off )" "$C_RST"
+    cat <<'EOF'
+ 1) Fetch all          5) Status (uncommitted / ahead / behind)
+ 2) Pull all           6) Last commit per repo
+ 3) Push all           7) Report from saved state
+ 4) Sync (fetch+pull+push)   8) List repositories
+ 9) Sources            d) Toggle dry run          0) Exit
+EOF
+    read -r -p "Choice: " choice || return 0
+    echo
+    case $choice in
+      0|q) return 0 ;;
+      1) CMD=fetch;  cmd_repos ;;
+      2) CMD=pull;   cmd_repos ;;
+      3) CMD=push;   cmd_repos ;;
+      4) CMD=sync;   cmd_repos ;;
+      5) CMD=status; cmd_repos ;;
+      6) CMD=log;    cmd_repos ;;
+      7) cmd_report ;;
+      8) cmd_list ;;
+      9) SUBARGS=(list); cmd_source ;;
+      d) DRY_RUN=$((1 - DRY_RUN)) ;;
+      *) warn "invalid choice" ;;
+    esac
+    EXIT_CODE=0
+  done
+}
+
+# ------------------------------------------------------------------ argument parsing
+parse_args() {
+  local a
+  local -a args=() pos=()
+  for a in "$@"; do
+    if [[ $a == --*=* ]]; then args+=("${a%%=*}" "${a#*=}"); else args+=("$a"); fi
+  done
+  set -- "${args[@]}"
+  while (( $# )); do
+    case $1 in
+      -s|--source)   need_val "$@"; FILTER_SOURCES+=("$2"); shift 2 ;;
+      -p|--path)     need_val "$@"; PATHS+=("$2"); shift 2 ;;
+      -f|--filter)   need_val "$@"; FILTERS+=("$2"); shift 2 ;;
+      --provider)    need_val "$@"; PROVIDER_FILTER=$2; shift 2 ;;
+      -d|--max-depth) need_val "$@"; OPT_DEPTH=$2
+                     is_uint "$OPT_DEPTH" && (( OPT_DEPTH <= 20 )) || usage_err "--max-depth must be an integer 0-20"
+                     shift 2 ;;
+      -j|--jobs)     need_val "$@"; OPT_JOBS=$2
+                     is_uint "$OPT_JOBS" && (( OPT_JOBS >= 1 && OPT_JOBS <= 64 )) || usage_err "--jobs must be an integer 1-64"
+                     shift 2 ;;
+      -n|--dry-run)  DRY_RUN=1; shift ;;
+      --fetch)       PULL_FETCH=1; shift ;;
+      --json)        JSON=1; shift ;;
+      -v|--verbose)  VERBOSE=1; shift ;;
+      -q|--quiet)    QUIET=1; shift ;;
+      --no-color)    COLOR_MODE=never; shift ;;
+      --color)       need_val "$@"
+                     case $2 in auto|always|never) COLOR_MODE=$2 ;; *) usage_err "--color expects auto|always|never" ;; esac
+                     shift 2 ;;
+      -h|--help)     usage; exit 0 ;;
+      --version)     echo "$PROG $VERSION"; exit 0 ;;
+      --)            shift; pos+=("$@"); break ;;
+      -*)            usage_err "unknown option: $1" ;;
+      *)             pos+=("$1"); shift ;;
+    esac
+  done
+  if (( ${#pos[@]} )); then
+    CMD=${pos[0]}
+    SUBARGS=("${pos[@]:1}")
+  fi
+}
+
+main() {
+  parse_args "$@"
+  setup_ui
+  require_tools
+  ensure_app_dirs
+  rotate_logs
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+  export LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
+
+  case $CMD in
+    "")
+      if [[ -t 0 && -t 1 ]]; then interactive_menu
+      else usage >&2; EXIT_CODE=64
+      fi ;;
+    fetch|pull|push|sync|status|log) cmd_repos ;;
+    list) cmd_list ;;
+    report) cmd_report ;;
+    source) cmd_source ;;
+    exclude) cmd_exclude ;;
+    config) cmd_config ;;
+    help) usage ;;
+    version) echo "$PROG $VERSION" ;;
+    *) usage_err "unknown command: $CMD" ;;
+  esac
+  return 0
+}
+
+main "$@"
+exit "$EXIT_CODE"
