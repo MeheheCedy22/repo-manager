@@ -1189,18 +1189,27 @@ cmd_report() {
   if (( ${#keep[@]} == 0 )); then note "No state recorded yet. Run '$PROG fetch' first."; return 0; fi
   local arr
   arr=$(printf '%s\n' "${keep[@]}" | jq -R . | jq -s .)
-  printf '%s%-9s %-44s %-19s %s%s\n' "$C_BLD" "STATE" "REPOSITORY" "LAST FETCHED" "BRANCHES" "$C_RST"
-  while IFS=$'\t' read -r st name lf nb; do
-    case $st in
-      both) st="pull+push" ;;
-      error) st="error" ;;
-    esac
-    printf '%-9s %-44s %-19s %s\n' "$st" "$name" "$lf" "$nb"
-  done < <(jq -r --argjson keep "$arr" '
+  local line w=44
+  local -a rows=()
+  mapfile -t rows < <(jq -r --argjson keep "$arr" '
     .repositories | to_entries[] | select(.key as $k | $keep | index($k)) | .value
     | [ (if .lastStatus == "error" then "error" elif .needsPull and .needsPush then "both"
          elif .needsPull then "pull" elif .needsPush then "push" else "ok" end),
         "\(.source)/\(.name)", (.lastFetched // "never"), ((.branches // {}) | length | tostring) ] | @tsv' "$STATE_FILE" | sort -t$'\t' -k2)
+  # the repository column grows to the longest name; 44 stays the minimum so short names print as before
+  for line in "${rows[@]}"; do
+    IFS=$'\t' read -r st name lf nb <<<"$line"
+    if (( ${#name} > w )); then w=${#name}; fi
+  done
+  printf '%s%-9s %-*s %-19s %s%s\n' "$C_BLD" "STATE" "$w" "REPOSITORY" "LAST FETCHED" "BRANCHES" "$C_RST"
+  for line in "${rows[@]}"; do
+    IFS=$'\t' read -r st name lf nb <<<"$line"
+    case $st in
+      both) st="pull+push" ;;
+      error) st="error" ;;
+    esac
+    printf '%-9s %-*s %-19s %s\n' "$st" "$w" "$name" "$lf" "$nb"
+  done
   note "state last updated: $(jq -r '.lastUpdated // "never"' "$STATE_FILE")"
 }
 

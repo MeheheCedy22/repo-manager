@@ -202,6 +202,19 @@ check "relative TMPDIR"               test $? = 0
 check "relative TMPDIR: cleaned up"   test -z "$(find reltmp -mindepth 1)"
 
 # --- menu: needs a terminal, which python3 provides here; skipped without it
+# --- report: columns stay aligned when a repository name is longer than the column
+export REPO_MANAGER_HOME=$S/reportapp
+git init -q "$S/rep/short"
+git init -q "$S/rep/games-others/active-directory-exploitation-for-beginners"
+run source add rep "$S/rep" >/dev/null 2>&1
+run fetch >/dev/null 2>&1
+out=$(run report 2>/dev/null)
+header=$(awk 'NR == 1 { print index($0, "LAST FETCHED") }' <<<"$out")
+cols=$(awk 'NR > 1 { print index($0, " never ") + 1 }' <<<"$out" | sort -u) # where the date column starts on each row
+check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
+check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
+check "report: under its header"      test "$cols" = "$header"
+
 # Each argument is one key press, sent once the screen has been quiet. "@text" waits until text appears and "^" waits
 # for the menu prompt: the menu forgets keys pressed before its prompt, so menu keys must not be sent any earlier.
 DRIVER='
