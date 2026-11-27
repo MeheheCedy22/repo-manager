@@ -266,7 +266,7 @@ if command -v python3 >/dev/null; then
   cd "$W" || exit 1
   out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
-  check "menu: one column"              test "$(items "$out")" = 13
+  check "menu: one column"              test "$(items "$out")" = 14
   check "menu: hints at adding a source" has 'No sources yet' "$out"
   out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
@@ -305,7 +305,7 @@ if command -v python3 >/dev/null; then
   check "keys: screen is never cleared" hasnt $'\e[2J' "$out"
   check "keys: no Press Enter"          hasnt 'Press Enter' "$out"
   out=$(plain_menu '\n' ^ 0)
-  check "keys: Enter shows the full menu" test "$(items "$out")" = 26
+  check "keys: Enter shows the full menu" test "$(items "$out")" = 28
   out=$(plain_menu d ^ 0)
   check "keys: d shows dry run on"      has 'Dry run: on' "$out"
   out=$(plain_menu x ^ 0)
@@ -369,6 +369,28 @@ if command -v python3 >/dev/null; then
   out=$(plain_menu s '2\n' ^ a "$S/pick/d\n" '\n' '\n' ^ 0)
   check "select: a new source joins it" status_is 'Sources: b, d' "$out"
 
+  # --- r finds repositories added to or removed from a source after state was written
+  export REPO_MANAGER_HOME=$S/scanapp
+  git init -q "$S/scan/old"
+  git init -q "$S/scan/gone"
+  run source add scan "$S/scan" >/dev/null 2>&1
+  run fetch >/dev/null 2>&1
+  git init -q "$S/scan/new"
+  rm -rf "$S/scan/gone"
+  out=$(plain_menu 7 ^ d ^ r ^ 0)
+  check "rescan: report misses the new repo" hasnt /scan/new "$(tr -d '\r' <<<"$out" | sed -n '/^  Report$/,/state last updated/p')"
+  check "rescan: dry run writes nothing" test "$(jq -r '.repositories | keys | join(" ")' "$REPO_MANAGER_HOME/state.json")" = "$S/scan/gone $S/scan/old"
+  out=$(plain_menu r ^ 7 ^ 0)
+  check "rescan: exit 0"                test $? = 0
+  check "rescan: lists the new repo"    has "new: $S/scan/new" "$out"
+  check "rescan: lists the removed repo" has "gone: $S/scan/gone" "$out"
+  check "rescan: report shows it now"   has scan/new "$(tr -d '\r' <<<"$out" | sed -n '/^  Report$/,/state last updated/p')"
+  # shellcheck disable=SC2016  # jq variable, not a shell one
+  check "rescan: state has it"          jq -e --arg p "$S/scan/new" '.repositories | has($p)' "$REPO_MANAGER_HOME/state.json"
+  check "rescan: no lock left"          test ! -e "$REPO_MANAGER_HOME/lock"
+  out=$(plain_menu r ^ 0)
+  check "rescan: second run finds nothing" has 'No new or removed repositories' "$out"
+
   # --- every existing menu key still does what it did
   out=$(plain_menu 1 ^ 2 ^ 3 ^ 4 ^ 5 ^ 6 ^ 7 ^ 8 ^ 9 ^ 0)
   for title in Fetch Pull Push Sync Status 'Last commit' Report List 'Show sources'; do
@@ -381,7 +403,7 @@ if command -v python3 >/dev/null; then
   chmod +x "$S/fakebin/fzf"
   out=$(PATH=$S/fakebin:$PATH menu ^ 0)
   check "fzf fails: exit 0"             test $? = 0
-  check "fzf fails: built-in menu"      test "$(items "$out")" = 13
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 14
 
   # --- real fzf, with options like the ones people set globally
   MY_FZF='--style full --height 75% --layout reverse --multi --border'

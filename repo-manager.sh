@@ -977,6 +977,7 @@ process_repo() { # idx path source rel
     sync)   w_fetch; w_snapshot; w_pull; w_snapshot; w_push; w_snapshot; w_remote_only; w_report_branches problems ;;
     status) w_snapshot; w_remote_only; w_status ;;
     log)    w_snapshot; w_log ;;
+    scan)   w_snapshot; w_remote_only; w_report_branches problems ;; # menu rescan: local reads only
   esac
   w_finalize "$idx"
   return 0
@@ -1058,7 +1059,7 @@ cmd_repos() {
   fi
 
   case $CMD in
-    fetch|pull|push|sync)
+    fetch|pull|push|sync|scan)
       if (( ! DRY_RUN )) && ! acquire_lock; then EXIT_CODE=3; return 0; fi ;;
   esac
 
@@ -1136,7 +1137,7 @@ cmd_repos() {
   fi
 
   case $CMD in
-    fetch|pull|push|sync)
+    fetch|pull|push|sync|scan)
       if (( ! DRY_RUN )); then update_state; fi ;;
   esac
 
@@ -1326,6 +1327,7 @@ MENU_ITEMS=(
   "8|List|discovered repositories"
   "-|Sources|"
   "9|Show sources|names, paths and depth"
+  "r|Rescan sources|find new and removed repositories, no network"
   "s|Select sources|choose which ones to run on"
   "a|Add source|add a directory to scan"
   "-|Options|"
@@ -1390,7 +1392,7 @@ menu_hints() { # short enough that the output of the last command stays on scree
   echo
   menu_status_line
   menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list
-  menu_hint_row 9 sources s select a add d "dry run" Enter menu 0 exit
+  menu_hint_row 9 sources r rescan s select a add d "dry run" Enter menu 0 exit
 }
 
 menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
@@ -1493,6 +1495,24 @@ menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means
   if (( same )); then FILTER_SOURCES=(); else FILTER_SOURCES=("${picked[@]}"); fi
 }
 
+menu_rescan() { # finds repositories added to or removed from the sources and records them in state.json
+  local before after p q=$QUIET n=0
+  before=$(jq -r '.repositories | keys[]' "$STATE_FILE" 2>/dev/null || true)
+  menu_head "Rescan sources"
+  CMD=scan QUIET=1
+  cmd_repos
+  QUIET=$q
+  if (( DRY_RUN )); then return 0; fi
+  after=$(jq -r '.repositories | keys[]' "$STATE_FILE" 2>/dev/null || true)
+  while IFS= read -r p; do
+    if [[ -n $p ]]; then printf '  %snew:%s %s\n' "$C_GRN" "$C_RST" "$p"; n=$((n + 1)); fi
+  done < <(comm -13 <(sort <<<"$before") <(sort <<<"$after"))
+  while IFS= read -r p; do
+    if [[ -n $p ]]; then printf '  %sgone:%s %s\n' "$C_YEL" "$C_RST" "$p"; n=$((n + 1)); fi
+  done < <(comm -23 <(sort <<<"$before") <(sort <<<"$after"))
+  if (( n == 0 )); then printf '  No new or removed repositories.\n'; fi
+}
+
 menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab completion
   # readline needs the user's locale: under LC_ALL=C it garbles non-ASCII paths
   LC_ALL=$USER_LC_ALL read -e -r -i "${2:-}" -p "$1" REPLY
@@ -1544,6 +1564,7 @@ interactive_menu() {
       7) menu_head "Report"; cmd_report ;;
       8) menu_head "List"; cmd_list ;;
       9) menu_head "Show sources"; SUBARGS=(list); cmd_source ;;
+      r) menu_rescan ;;
       s) menu_select_sources ;;
       a) menu_add_source ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
