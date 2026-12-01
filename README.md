@@ -1,0 +1,87 @@
+# repo-manager
+
+Fetch, pull, push and inspect many local git repositories at once, from one Bash script.
+
+It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, Azure DevOps, self-hosted), because it only runs plain `git`, normally over SSH. It never clones, calls host APIs or stores credentials.
+
+## Safety
+
+- Pull is fast-forward only. Diverged branches are reported, never merged, rebased, reset or stashed.
+- Repos with uncommitted changes to tracked files, or with a merge, rebase, cherry-pick, revert or bisect in progress, are skipped and reported. Untracked files do not block a pull.
+- Branches that are not checked out are fast-forwarded without touching any working tree.
+- Push only sends a branch to its existing upstream. It never forces, pushes tags or creates remote branches.
+- Network calls never prompt (ssh `BatchMode`, `GIT_TERMINAL_PROMPT=0`) and are wrapped in a timeout.
+- `-n` / `--dry-run` makes no network calls and changes nothing.
+- A lock stops two runs from overlapping.
+
+## Requirements
+
+- bash >= 4.4 (on macOS: `brew install bash`)
+- git >= 2.23
+- jq >= 1.6
+- optional: `timeout` (or `gtimeout`) and `fzf` >= 0.60 for the menu
+
+## Install
+
+```sh
+git clone <this repo> && cd repo-manager
+ln -s "$PWD/repo-manager.sh" ~/.local/bin/repo-manager   # or anywhere on your PATH
+```
+
+## Quick start
+
+```sh
+repo-manager source add personal ~/code -d 3   # scan ~/code up to 3 levels deep
+repo-manager status                             # local state, no network
+repo-manager sync -n                            # see what sync would do
+repo-manager sync -j 8                          # fetch + pull + push, 8 repos in parallel
+repo-manager                                    # interactive menu
+```
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `fetch` | `git fetch --all --prune`; reports branches that have updates |
+| `pull` | fast-forwards branches that are behind (offline unless `--fetch`) |
+| `push` | pushes branches that are ahead of their upstream |
+| `sync` | fetch + pull + push in one pass |
+| `status` | uncommitted changes and ahead/behind/diverged/gone per branch, no network |
+| `log` | last commit per repository |
+| `list` | discovered repositories |
+| `report` | last known state from `state.json`, no git calls |
+| `source add NAME PATH [-d N]` / `remove` / `list` / `enable` / `disable` | directories to scan |
+| `exclude add` / `remove` / `list PATTERN` | skip repos by path, folder name or glob |
+| `config show` / `path` / `set KEY VALUE` | settings |
+
+Common options: `-s SOURCE`, `-p DIR`, `-f FILTER`, `--provider NAME`, `-d DEPTH`, `-j JOBS`, `-n`, `--json`, `-v`, `-q`, `--color WHEN`. Run `repo-manager.sh --help` for the full list.
+
+Exit codes: `0` ok, `1` fatal, `2` finished with per-repo errors, `3` another run holds the lock, `64` usage error, `130`/`143` interrupted.
+
+## Interactive menu
+
+Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed). From the menu you can also add sources, rescan them for new or removed repos, and pick which sources to run on for the current session.
+
+## Files
+
+Everything lives in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`):
+
+- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `pruneDirs`, `hostProviders`)
+- `state.json`: last known state per repo and branch
+- `logs/`: the 5 newest run logs
+- `lock/`: present while a fetch, pull, push or sync is running
+
+Old v1 config files are migrated automatically; a backup is kept as `config.json.v1.bak`.
+
+## Development
+
+```sh
+bash -n repo-manager.sh && shellcheck repo-manager.sh test-regressions.sh
+bash test-regressions.sh   # sandboxed; the menu checks need python3
+```
+
+See [AGENTS.md](AGENTS.md) for architecture, conventions and the hard rules every change must follow.
+
+## License
+
+[MIT](LICENSE)
