@@ -97,5 +97,4 @@ SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g.
 
 ## Roadmap
 
-- `Manage-Repos.ps1` port with the same commands, config and state schema, and the same safety rules.
 - Possible opt-in features (not implemented, ask first): pushing new local branches, creating local branches for remote-only ones, treating untracked files as dirty.
