@@ -74,6 +74,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
+- Table columns (repo lines, branch lines, `list`, `source list`, `report`, menu) are exactly as wide as their longest value or header; never add fixed widths. `--help` stays within 80 columns.
 - Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).
 - A branch being rebased or bisected has an empty `%(worktreepath)` because HEAD is detached, so `w_find_held` reads `head-name` and `BISECT_START` in every worktree. Do not rely on git refusing the update: git 2.25 moves the ref anyway.
 - Convert user paths with `fullpath` (may not exist yet) or `abspath` (must be an existing directory). Never use a bare `cd` on a relative path: with `CDPATH` set it goes elsewhere and prints the directory.

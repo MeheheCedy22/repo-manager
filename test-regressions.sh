@@ -215,6 +215,27 @@ check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
 check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
 check "report: under its header"      test "$cols" = "$header"
 
+# --- list, source list and branch lines: each column is as wide as its longest value
+git init -q "$S/rep2/x"
+run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1
+out=$(run list 2>/dev/null)
+check "list: columns line up"         test "$(grep -o '^[^/]* /' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
+check "list: no padding past the longest" grep -q '^a-source-name-longer-than-14 /' <<<"$out"
+out=$(run source list 2>/dev/null)
+check "source list: columns line up"  test "$(awk '{ print index($0, "/") }' <<<"${out//PATH/\/}" | sort -u | wc -l)" = 1
+repo longbranch
+behind_branch "$S/longbranch/r" feature/a-branch-name-longer-than-24
+out=$(run status -p "$S/longbranch" 2>/dev/null)
+check "branch lines: messages line up" test "$(grep -o '^    [^ ]* *' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
+out=$(run status -p "$S/rep" 2>/dev/null)
+check "repo lines: [..] lines up"     test "$(grep '\[' <<<"$out" | awk '{ print index($0, "[") }' | sort -u | wc -l)" = 1
+check "help: at most 80 columns"      test "$(run --help | awk 'length > 80' | wc -l)" = 0
+git -C "$S/rep/short" commit -q --allow-empty -m "a subject"
+out=$(bash "$TOOL" --color always log -p "$S/rep/short" 2>/dev/null)
+check "log: hash is colored"          grep -q $'^    \e\[33m[0-9a-f]* *\e\[0m' <<<"$out"
+out=$(run log -p "$S/rep/short" --json 2>/dev/null)
+check "log: json message stays plain" grep -qE '^[0-9a-f]+ [0-9-]+ .*: a subject$' <<<"$(jq -r '.repos[0].events[0].message' <<<"$out")"
+
 # Each argument is one key press, sent once the screen has been quiet. "@text" waits until text appears and "^" waits
 # for the menu prompt: the menu forgets keys pressed before its prompt, so menu keys must not be sent any earlier.
 DRIVER='

@@ -169,54 +169,85 @@ cleanup() {
 
 usage() {
   cat <<EOF
-$PROG $VERSION - manage many git repositories at once (any git platform, SSH friendly)
+$PROG $VERSION
+Manage many local git repositories at once (any git host, SSH friendly).
 
 USAGE
   $PROG [options] <command> [args]
-  $PROG                       interactive menu (when run in a terminal; uses fzf if installed)
+  $PROG
+      with no command, in a terminal: interactive menu (uses fzf if installed)
 
-REPOSITORY COMMANDS (act on every branch of every discovered repository)
-  fetch      git fetch --all --prune; report branches that have updates
-  pull       fast-forward local branches that are behind their upstream (offline unless --fetch)
-  push       push local branches that are ahead of their upstream (never forced, never new branches)
-  sync       fetch + pull + push in one pass
-  status     uncommitted changes and ahead/behind/diverged/gone for each branch (no network)
-  log        last commit per repository
-  list       list discovered repositories
-  report     show the last known state from state.json (no git calls)
+REPOSITORY COMMANDS  (every branch of every discovered repository)
+  fetch     git fetch --all --prune; report branches that have updates
+  pull      fast-forward branches that are behind their upstream
+            (no network unless --fetch)
+  push      push branches that are ahead of their upstream
+            (never forced, never new branches)
+  sync      fetch + pull + push in one pass
+  status    uncommitted changes and ahead/behind/diverged/gone per branch
+            (no network)
+  log       last commit per repository
+  list      list discovered repositories
+  report    last known state from state.json (no git calls)
 
 CONFIGURATION COMMANDS
-  source add NAME PATH [-d DEPTH]   add a directory that is scanned recursively
-                                    (PATH may be relative or start with ~; it is saved as a full path)
-  source remove NAME | list | enable NAME | disable NAME
-  exclude add PATTERN | remove PATTERN | list
-                                    PATTERN = path (also excludes everything below it; relative paths
-                                    are saved as full paths), repo folder name, or glob matched
-                                    against the absolute path
-  config show | path | set KEY VALUE
-                                    keys: maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
+  source                       directories that are scanned for repositories
+    add NAME PATH [-d DEPTH]   add a source; PATH may be relative or start
+                               with ~ and is saved as a full path; -d sets
+                               its own search depth
+    remove NAME                remove a source (repositories are untouched)
+    enable NAME                use a disabled source again
+    disable NAME               skip a source without removing it
+    list                       show all sources (default)
+
+  exclude                      repositories to skip
+    add PATTERN                PATTERN is a path (also excludes everything
+                               below it; saved as a full path), a repo
+                               folder name, or a glob matched against the
+                               absolute path
+    remove PATTERN             remove an exclusion
+    list                       show all exclusions (default)
+
+  config                       settings in config.json
+    show                       print the whole config (default)
+    path                       print where config.json is
+    set KEY VALUE              change a setting; KEY is one of:
+      maxDepth N                 search depth below each source, 0-20
+      jobs N                     parallel jobs, 1-64
+      networkTimeoutSeconds N    timeout for network git calls, >= 5
+      includeNestedRepos BOOL    true or false
+      sshOptions TEXT            options added to every ssh call
 
 OPTIONS
-  -s, --source NAME     only this configured source (repeatable)
-  -p, --path DIR        scan DIR instead of the configured sources (repeatable, not saved)
-  -f, --filter TEXT     only repositories whose relative path contains TEXT (case-insensitive, globs allowed)
-      --provider NAME   only repositories whose remote is on this provider (github, gitlab, bitbucket, ...)
-  -d, --max-depth N     directory levels to search below each source (0 = the source itself is a repo)
-  -j, --jobs N          parallel jobs (default from config, currently $DEF_JOBS)
-  -n, --dry-run         show what would happen; no network access, nothing is changed
-      --fetch           (pull) run a fetch first
-      --json            machine readable output on stdout
-  -v, --verbose         also show up-to-date branches and informational lines
-  -q, --quiet           only show repositories that need attention
-      --color WHEN      auto | always | never        (NO_COLOR is honoured)
-  -h, --help            this text           --version
+  -s, --source NAME    only this configured source (repeatable)
+  -p, --path DIR       scan DIR instead of the sources (repeatable, not saved)
+  -f, --filter TEXT    only repositories whose relative path contains TEXT
+                       (case-insensitive, globs allowed)
+      --provider NAME  only repositories whose remote is on this provider
+                       (github, gitlab, bitbucket, ...)
+  -d, --max-depth N    directory levels to search below each source
+                       (0 = the source itself is a repository)
+  -j, --jobs N         parallel jobs (default from config, currently $DEF_JOBS)
+  -n, --dry-run        show what would happen; no network, nothing changed
+      --fetch          (pull) run a fetch first
+      --json           machine readable output on stdout
+  -v, --verbose        also show up-to-date branches and informational lines
+  -q, --quiet          only show repositories that need attention
+      --color WHEN     auto | always | never (NO_COLOR is honoured)
+      --no-color       same as --color never
+  -h, --help           this text
+      --version        print the version
 
 SAFETY
-  * pull is --ff-only; diverged branches, dirty working trees and repos in the middle of a
-    merge/rebase/cherry-pick/bisect are skipped and reported, never touched.
-  * branches that are not checked out are fast-forwarded without touching your working tree.
-  * push only sends commits to the branch's existing upstream; no force, no tags, no new branches.
-  * network commands never prompt (BatchMode for ssh, no terminal prompts) and have a timeout.
+  * pull is --ff-only; diverged branches, dirty working trees and repos in
+    the middle of a merge/rebase/cherry-pick/bisect are skipped and
+    reported, never touched.
+  * branches that are not checked out are fast-forwarded without touching
+    your working tree.
+  * push only sends commits to the branch's existing upstream; no force,
+    no tags, no new branches.
+  * network commands never prompt (BatchMode for ssh, no terminal prompts)
+    and have a timeout.
   * mutating commands take a lock so two runs cannot overlap.
 
 EXAMPLES
@@ -496,7 +527,7 @@ resolve_roots() {
   return 0
 }
 
-REPO_PATH=() REPO_SRC=() REPO_REL=()
+REPO_PATH=() REPO_SRC=() REPO_REL=() REPO_W=0
 EXCLUDED_COUNT=0
 discover_repos() {
   REPO_PATH=() REPO_SRC=() REPO_REL=()
@@ -652,14 +683,14 @@ classify_git_error() { # rc output -> short human reason
 # ------------------------------------------------------------------ worker (one per repository, runs in a subshell)
 W_PATH="" W_REL="" W_SOURCE="" W_BR="" W_EV="" W_RO="" W_BODY=""
 W_HOST="" W_PROTO="" W_PROVIDER="" W_REMOTEURL="" W_CUR=""
-W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1
+W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_BW=0
 W_REMOTES=()
 W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
 declare -A W_ONCE=() W_HELD=()
 readonly FMT=$'%(refname)\x1f%(upstream)\x1f%(upstream:short)\x1f%(upstream:remotename)\x1f%(upstream:remoteref)\x1f%(upstream:track,nobracket)\x1f%(worktreepath)'
 
-w_event() { # level branch action message ; levels: info out plan act warn error
-  local level=$1 branch=$2 action=$3 msg=$4 col=''
+w_event() { # level branch action message [shown] ; levels: info out plan act warn error ; shown: colored text for the screen
+  local level=$1 branch=$2 action=$3 msg=$4 shown=${5:-} col=''
   msg=${msg//[$'\t\r\n']/ }
   printf '%s\t%s\t%s\t%s\n' "$level" "$branch" "$action" "$msg" >>"$W_EV"
   if [[ $level == info ]] && (( ! VERBOSE )); then return 0; fi
@@ -667,9 +698,9 @@ w_event() { # level branch action message ; levels: info out plan act warn error
     act) col=$C_GRN ;; plan) col=$C_CYN ;; warn) col=$C_YEL ;; error) col=$C_RED ;; info) col=$C_DIM ;;
   esac
   if [[ -n $branch ]]; then
-    printf '    %-24s %s%s%s\n' "$branch" "$col" "$msg" "$C_RST" >>"$W_BODY"
+    printf '    %-*s %s%s%s\n' "$W_BW" "$branch" "$col" "$msg" "$C_RST" >>"$W_BODY"
   else
-    printf '    %s%s%s\n' "$col" "$msg" "$C_RST" >>"$W_BODY"
+    printf '    %s%s%s\n' "$col" "${shown:-$msg}" "$C_RST" >>"$W_BODY"
   fi
 }
 
@@ -721,6 +752,8 @@ w_snapshot() { # fills the W_* branch arrays from refs/heads
     fi
     W_NAME+=("${ref#refs/heads/}") W_UP+=("$up") W_UPS+=("$ups") W_REMOTE+=("$remote") W_RREF+=("$rref")
     W_AHEAD+=("$ahead") W_BEHIND+=("$behind") W_GONE+=("$gone") W_WT+=("$wt")
+    # branch column is as wide as the longest branch name in this repo
+    if (( ${#W_NAME[-1]} > W_BW )); then W_BW=${#W_NAME[-1]}; fi
     printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${ref#refs/heads/}" "$ups" "$ahead" "$behind" "$gone" "$wt" >>"$W_BR"
   done <<<"$out"
   return 0
@@ -901,8 +934,11 @@ w_log() {
     w_event out "" log "no commits yet"
     return 0
   fi
-  if out=$(git -C "$W_PATH" log -1 --date=short --pretty=format:'%h %ad %an: %s' 2>&1); then
-    w_event out "" log "$out"
+  local h d a m
+  if out=$(git -C "$W_PATH" log -1 --date=short --pretty=format:'%h%x1f%ad%x1f%an%x1f%s' 2>&1); then
+    IFS=$'\x1f' read -r h d a m <<<"$out"
+    m=${m//[$'\t\r\n']/ }
+    w_event out "" log "$h $d $a: $m" "$C_YEL$h$C_RST $C_GRN$d$C_RST $C_CYN$a$C_RST: $m"
   else
     w_event error "" log "git log failed: ${out%%$'\n'*}"
   fi
@@ -923,7 +959,11 @@ w_finalize() { # writes <idx>.json, <idx>.status, <idx>.out
   meta=""
   if [[ $W_VALID == true ]]; then meta="[$label $SEP $W_PROTO $SEP $W_CUR]"; fi
   {
-    printf '%s%s%s %s%s%s%s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$W_SOURCE/$W_REL" "$C_RST" "${meta:+ $C_DIM}" "$meta" "$C_RST"
+    if [[ -n $meta ]]; then
+      printf '%s%s%s %s%-*s%s %s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$REPO_W" "$W_SOURCE/$W_REL" "$C_RST" "$C_DIM" "$meta" "$C_RST"
+    else
+      printf '%s%s%s %s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$W_SOURCE/$W_REL" "$C_RST"
+    fi
     cat -- "$W_BODY"
   } >"$TMP/$idx.out"
   printf '%s' "$status" >"$TMP/$idx.status"
@@ -1048,6 +1088,10 @@ cmd_repos() {
   if ! resolve_roots; then EXIT_CODE=1; return 0; fi
   discover_repos
   TOTAL=${#REPO_PATH[@]}
+  REPO_W=0 # name column of the repo lines: the longest source/name, read by the workers
+  for ((i = 0; i < TOTAL; i++)); do
+    if (( ${#REPO_SRC[$i]} + 1 + ${#REPO_REL[$i]} > REPO_W )); then REPO_W=$((${#REPO_SRC[$i]} + 1 + ${#REPO_REL[$i]})); fi
+  done
 
   if (( TOTAL == 0 )); then
     if (( JSON )); then
@@ -1149,7 +1193,7 @@ cmd_repos() {
 }
 
 cmd_list() {
-  local i
+  local i w=0
   load_config
   if ! resolve_roots; then EXIT_CODE=1; return 0; fi
   discover_repos
@@ -1159,8 +1203,11 @@ cmd_list() {
     done | jq -Rn '[inputs | split("\t") | {source: .[0], name: .[1], path: .[2]}]'
     return 0
   fi
+  for ((i = 0; i < ${#REPO_SRC[@]}; i++)); do
+    if (( ${#REPO_SRC[$i]} > w )); then w=${#REPO_SRC[$i]}; fi
+  done
   for ((i = 0; i < ${#REPO_PATH[@]}; i++)); do
-    printf '%-14s %s%s\n' "${REPO_SRC[$i]}" "${REPO_PATH[$i]}" ""
+    printf '%-*s %s%s\n' "$w" "${REPO_SRC[$i]}" "${REPO_PATH[$i]}" ""
   done
   note "${#REPO_PATH[@]} repositories (excluded by config: $EXCLUDED_COUNT)"
 }
@@ -1190,26 +1237,24 @@ cmd_report() {
   if (( ${#keep[@]} == 0 )); then note "No state recorded yet. Run '$PROG fetch' first."; return 0; fi
   local arr
   arr=$(printf '%s\n' "${keep[@]}" | jq -R . | jq -s .)
-  local line w=44
+  local line ws=5 w=10 wl=12 # header widths: STATE REPOSITORY "LAST FETCHED"
   local -a rows=()
   mapfile -t rows < <(jq -r --argjson keep "$arr" '
     .repositories | to_entries[] | select(.key as $k | $keep | index($k)) | .value
-    | [ (if .lastStatus == "error" then "error" elif .needsPull and .needsPush then "both"
+    | [ (if .lastStatus == "error" then "error" elif .needsPull and .needsPush then "pull+push"
          elif .needsPull then "pull" elif .needsPush then "push" else "ok" end),
         "\(.source)/\(.name)", (.lastFetched // "never"), ((.branches // {}) | length | tostring) ] | @tsv' "$STATE_FILE" | sort -t$'\t' -k2)
-  # the repository column grows to the longest name; 44 stays the minimum so short names print as before
+  # each column is as wide as its longest value or header
   for line in "${rows[@]}"; do
     IFS=$'\t' read -r st name lf nb <<<"$line"
+    if (( ${#st} > ws )); then ws=${#st}; fi
     if (( ${#name} > w )); then w=${#name}; fi
+    if (( ${#lf} > wl )); then wl=${#lf}; fi
   done
-  printf '%s%-9s %-*s %-19s %s%s\n' "$C_BLD" "STATE" "$w" "REPOSITORY" "LAST FETCHED" "BRANCHES" "$C_RST"
+  printf '%s%-*s %-*s %-*s %s%s\n' "$C_BLD" "$ws" "STATE" "$w" "REPOSITORY" "$wl" "LAST FETCHED" "BRANCHES" "$C_RST"
   for line in "${rows[@]}"; do
     IFS=$'\t' read -r st name lf nb <<<"$line"
-    case $st in
-      both) st="pull+push" ;;
-      error) st="error" ;;
-    esac
-    printf '%-9s %-*s %-19s %s\n' "$st" "$w" "$name" "$lf" "$nb"
+    printf '%-*s %-*s %-*s %s\n' "$ws" "$st" "$w" "$name" "$wl" "$lf" "$nb"
   done
   note "state last updated: $(jq -r '.lastUpdated // "never"' "$STATE_FILE")"
 }
@@ -1254,13 +1299,23 @@ cmd_source() {
       note "Source '$name' ${sub}d" ;;
     list|ls)
       if (( JSON )); then jq '.sources' "$CONFIG_FILE"; return 0; fi
-      local n p d e ex full
-      printf '%s%-14s %-8s %-6s %s%s\n' "$C_BLD" NAME ENABLED DEPTH PATH "$C_RST"
-      while IFS=$'\t' read -r n p d e; do
+      local n p d e ex full line wn=4 we=7 wd=5 # header widths: NAME ENABLED DEPTH
+      local -a rows=()
+      mapfile -t rows < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring | sub("^null$"; "default")), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
+      # each column is as wide as its longest value or header
+      for line in "${rows[@]}"; do
+        IFS=$'\t' read -r n p d e <<<"$line"
+        if (( ${#n} > wn )); then wn=${#n}; fi
+        if (( ${#e} > we )); then we=${#e}; fi
+        if (( ${#d} > wd )); then wd=${#d}; fi
+      done
+      printf '%s%-*s %-*s %-*s %s%s\n' "$C_BLD" "$wn" NAME "$we" ENABLED "$wd" DEPTH PATH "$C_RST"
+      for line in "${rows[@]}"; do
+        IFS=$'\t' read -r n p d e <<<"$line"
         ex=""
         if full=$(abspath "$p"); then p=$full; else ex=" ${C_RED}(missing)${C_RST}"; fi
-        printf '%-14s %-8s %-6s %s%s\n' "$n" "$e" "${d/null/default}" "$p" "$ex"
-      done < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
+        printf '%-*s %-*s %-*s %s%s\n' "$wn" "$n" "$we" "$e" "$wd" "$d" "$p" "$ex"
+      done
       ;;
     *) usage_err "unknown 'source' subcommand: $sub" ;;
   esac
@@ -1336,9 +1391,15 @@ MENU_ITEMS=(
 )
 MENU_KEY=""
 FZF_OK=0
+MENU_LW=0 # label column width: the longest label
+for _item in "${MENU_ITEMS[@]}"; do
+  IFS='|' read -r _k _l _ <<<"$_item"
+  if [[ $_k != - ]] && (( ${#_l} > MENU_LW )); then MENU_LW=${#_l}; fi
+done
+unset _item _k _l
 
 menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
-menu_item() { printf '   %s%s%s  %-16s%s%s%s\n' "$C_CYN" "$1" "$C_RST" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
+menu_item() { printf '   %s%s%s  %-*s  %s%s%s\n' "$C_CYN" "$1" "$C_RST" "$MENU_LW" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
 menu_repos() { menu_head "$2"; CMD=$1; cmd_repos; } # command, title
 
 menu_status() { # plain text: what the next command runs on, and whether it is a dry run
@@ -1416,7 +1477,7 @@ menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fz
   for item in "${MENU_ITEMS[@]}"; do
     IFS='|' read -r k l h <<<"$item"
     if [[ $k == - ]]; then continue; fi
-    printf -v input '%s%s  %-16s%s\n' "$input" "$k" "$l" "$h"
+    printf -v input '%s%s  %-*s  %s\n' "$input" "$k" "$MENU_LW" "$l" "$h"
     keys+=$k,
   done
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle \
@@ -1431,11 +1492,11 @@ menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fz
   MENU_KEY=${k:-${item%% *}}
 }
 
-# The pickers read names, paths, on and marked, and fill chosen, from menu_select_sources.
+# The pickers read names, paths, on, marked and nw (name width), and fill chosen, from menu_select_sources.
 menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
   local i input="" bind="" out rc=0 line
   for i in "${!names[@]}"; do
-    printf -v input '%s%s\t%-16s %s%s\n' "$input" "$i" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    printf -v input '%s%s\t%-*s %s%s\n' "$input" "$i" "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
     if [[ -n ${marked[$i]:-} ]]; then bind+="pos($((i + 1)))+select+"; fi
   done
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --multi --no-preview --cycle \
@@ -1455,7 +1516,7 @@ menu_pick_text() { # 0 = picked, 1 = cancelled
   for i in "${!names[@]}"; do
     mark=' '
     if [[ -n ${marked[$i]:-} ]]; then mark=x; fi
-    printf '   %s%2s%s  [%s]  %-16s %s%s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    printf '   %s%2s%s  [%s]  %-*s %s%s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
   done
   printf '\n  %sNumbers separated by spaces, a = all enabled, empty = keep.%s\n' "$C_DIM" "$C_RST"
   read -r -p "  $C_CYN$SYM_PROMPT$C_RST " reply || return 1
@@ -1473,7 +1534,7 @@ menu_pick_text() { # 0 = picked, 1 = cancelled
 }
 
 menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means all enabled sources
-  local line name path depth enabled s i rc=0 same=1
+  local line name path depth enabled s i rc=0 same=1 nw=0
   local -a names=() paths=() on=() picked=()
   local -A current=() marked=() chosen=()
   if (( ${#PATHS[@]} )); then note "--path is in use, so sources do not apply."; return 0; fi
@@ -1483,6 +1544,7 @@ menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means
     IFS=$'\t' read -r name path depth enabled <<<"$line"
     if [[ -n ${current[$name]:-} ]] || { (( ${#FILTER_SOURCES[@]} == 0 )) && [[ $enabled == true ]]; }; then marked[${#names[@]}]=1; fi
     names+=("$name") paths+=("$path") on+=("$enabled")
+    if (( ${#name} > nw )); then nw=${#name}; fi
   done
   if (( FZF_OK )); then menu_pick_fzf || rc=$?; else rc=2; fi
   if (( rc == 2 )); then rc=0; menu_pick_text || rc=$?; fi
