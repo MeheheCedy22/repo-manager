@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.4.1"
+readonly VERSION="2.5.2"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -109,6 +109,7 @@ INCLUDE_NESTED=0
 SELF_UPDATE=1
 USE_FZF=1
 FZF_LAYOUT=list
+QUEUE=0 QUEUE_DELAY=3 # settings.commandQueue, settings.queueDelaySeconds: the split menu's command queue
 SPLIT_DIR="" # the menu's temp files: inputrc, and the split menu's run outputs
 SELF="" # this script, as a full path
 SSH_OPTS=$DEF_SSH_OPTS
@@ -121,13 +122,13 @@ TIMEOUT_BIN=""
 # ------------------------------------------------------------------ UI
 C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST='' C_DRY=''
 E_RED='' E_YEL='' E_RST=''
-SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...'
+SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...' SYM_RUN='>'
 
 setup_ui() {
   local lc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
   lc=${lc,,}
   if [[ $lc == *utf-8* || $lc == *utf8* ]]; then
-    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯' SYM_MORE='…'
+    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯' SYM_MORE='…' SYM_RUN='▶'
   fi
   if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
     if [[ -t 1 || $COLOR_MODE == always ]]; then
@@ -238,6 +239,10 @@ CONFIGURATION COMMANDS
                                  true; false prints the menu instead)
       fzfLayout list|split       fzf menu layout; split shows each command's
                                  output beside the menu
+      commandQueue BOOL          split layout: keys pressed while a command
+                                 runs are queued (default false)
+      queueDelaySeconds N        queued commands: undo time, and the pause
+                                 after the previous one, 0-60 (default 3)
       pruneDirs "DIR ..."        folder names never searched for repositories
       hostProviders "HOST=NAME ..."  provider shown for your own git hosts
 
@@ -466,7 +471,8 @@ load_config() {
                           (.includeNestedRepos // false), (.sshOptions // $s),
                           (if .selfUpdate == false then "false" else "true" end),
                           (if .useFzf == false then "false" else "true" end),
-                          (if .fzfLayout == "split" then "split" else "list" end) ] | .[] | tostring' "$CONFIG_FILE")
+                          (if .fzfLayout == "split" then "split" else "list" end),
+                          (.commandQueue == true), (.queueDelaySeconds // 3) ] | .[] | tostring' "$CONFIG_FILE")
   DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
   in_range "$DEPTH" 0 20 || die "config: settings.maxDepth must be an integer 0-20"
   in_range "$JOBS" 1 64 || die "config: settings.jobs must be an integer 1-64"
@@ -478,6 +484,10 @@ load_config() {
   USE_FZF=1
   if [[ ${v[6]} == false ]]; then USE_FZF=0; fi
   FZF_LAYOUT=${v[7]}
+  QUEUE=0
+  if [[ ${v[8]} == true ]]; then QUEUE=1; fi
+  QUEUE_DELAY=${v[9]}
+  in_range "$QUEUE_DELAY" 0 60 || die "config: settings.queueDelaySeconds must be an integer 0-60"
 
   if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
 
@@ -1529,6 +1539,12 @@ cmd_config() {
         fzfLayout)
                    [[ $val == list || $val == split ]] || usage_err "fzfLayout must be list or split"
                    json_edit "$CONFIG_FILE" --arg v "$val" '.settings.fzfLayout = $v' ;;
+        commandQueue)
+                   [[ $val == true || $val == false ]] || usage_err "commandQueue must be true or false"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.commandQueue = $v' ;;
+        queueDelaySeconds)
+                   in_range "$val" 0 60 || usage_err "queueDelaySeconds must be 0-60"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.queueDelaySeconds = $v' ;;
         pruneDirs) json_edit "$CONFIG_FILE" --arg v "$val" '.settings.pruneDirs = [$v | splits("[ ,]+") | select(length > 0)]' ;;
         hostProviders)
                    read -ra kvs <<<"${val//,/ }"
@@ -1883,6 +1899,8 @@ SETTING_ITEMS=(
   "8|pruneDirs|list|Folder names never searched, separated by spaces"
   "9|hostProviders|list|HOST=PROVIDER pairs, separated by spaces"
   "l|fzfLayout|choice|list split"
+  "k|commandQueue|bool|"
+  "w|queueDelaySeconds|num|Seconds to undo a queued command, and the pause before it runs, 0-60"
 )
 
 menu_save() { # what to run, as words: shows it in a dry run; a subshell, because a rejected value must not close the menu
@@ -1920,7 +1938,8 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t), (.includeNestedRepos == true), (.sshOptions // $s),
       (.selfUpdate != false), (.useFzf != false), ((.pruneDirs // $p) | join(" ")),
       ((.hostProviders // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")),
-      (if .fzfLayout == "split" then "split" else "list" end) | tostring' "$CONFIG_FILE")
+      (if .fzfLayout == "split" then "split" else "list" end), (.commandQueue == true), (.queueDelaySeconds // 3)
+      | tostring' "$CONFIG_FILE")
     mapfile -t excl < <(jq -r '(.exclusions // [])[]' "$CONFIG_FILE") # as saved, so remove finds them
     srcs=() on=""
     for line in "${SRC_LINES[@]}"; do
@@ -1946,7 +1965,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
     fi
     case ${MENU_KEY,,} in
       0|q|""|none|$'\e'|$'\x04') return 0 ;;
-      [1-9]|l)
+      [1-9]|l|k|w)
         for i in "${!SETTING_ITEMS[@]}"; do
           if [[ ${SETTING_ITEMS[i]%%|*} == "${MENU_KEY,,}" ]]; then break; fi
         done
@@ -2006,43 +2025,228 @@ split_pw() { # columns menu-width -> preview width: the rest, but at least a thi
   printf '%s' "$pw"
 }
 
-split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." prints fzf actions; "follow DIR KEY" prints the output
-  if [[ $1 == size ]]; then # "size WIDTH", on a resize: the menu keeps its width, the output gets the rest
-    printf 'change-preview-window(right,%s,follow,wrap)' "$(split_pw "$(term_cols)" "$2")"
-    return 0
-  fi
-  local action=$1 dir=$2 key=$3 line="" item k l h
+split_label() { # menu key -> its label
+  local item k l h
+  for item in "${MENU_ITEMS[@]}"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == "$1" ]]; then printf '%s' "$l"; return 0; fi
+  done
+}
+
+split_start() { # dir key args...: starts the command of a menu key in the background, its output in dir/out
+  local dir=$1 key=$2 l
   local -a cmd=()
-  shift 3
+  shift 2
   case $key in
     1) cmd=(fetch) ;; 2) cmd=(pull) ;; 3) cmd=(push) ;; 4) cmd=(sync) ;; 5) cmd=(status) ;;
     6) cmd=(log) ;; 7) cmd=(report) ;; 8) cmd=(list) ;; 9) cmd=(source list) ;;
   esac
-  for item in "${MENU_ITEMS[@]}"; do
-    IFS='|' read -r k l h <<<"$item"
-    if [[ $k == "$key" ]]; then break; fi
-    l="" h=""
+  l=$(split_label "$key")
+  rm -f -- "$dir/note" "$dir/rc" "$dir/pid"
+  printf '%s' "$l" >"$dir/label"
+  printf '%s  (%s %s)\n\n' "$l" "$PROG" "${cmd[*]}" >"$dir/out"
+  # stdin and stdout away from fzf, which would otherwise wait for the command to end
+  ( rc=0; bash "$SELF" --color always "$@" "${cmd[@]}" || rc=$?; split_now >"$dir/done"; echo "$rc" >"$dir/rc" ) \
+    </dev/null >>"$dir/out" 2>&1 & # || rc: errexit
+  echo $! >"$dir/pid"
+}
+
+# The command queue (settings.commandQueue; dir/qdelay holds the delay while it is on): one file per queued command in
+# dir/q, run in order by split_runner. A queued command can be taken back for queueDelaySeconds, and starts that long
+# after the previous one ends. The runner shows the queue in fzf's header and what happens in the preview's label,
+# through fzf's --listen port and bash's /dev/tcp; without those they change only when a key is pressed.
+split_now() { # milliseconds since the epoch
+  if [[ -n ${EPOCHREALTIME:-} ]]; then printf '%s' $(( ${EPOCHREALTIME//[.,]/} / 1000 )); else printf '%s000' "$(printf '%(%s)T' -1)"; fi
+}
+
+split_queue() { # dir -> QFILES: the queued commands, first one first
+  local f
+  QFILES=()
+  for f in "$1"/q/[0-9]*; do
+    if [[ -e $f ]]; then QFILES+=("$f"); fi
   done
+}
+
+split_entry() { # file -> QENTRY: key, time it was queued, then the command's options; non-zero if it is gone
+  QENTRY=()
+  mapfile -d '' -t QENTRY 2>/dev/null <"$1" && (( ${#QENTRY[@]} >= 2 ))
+}
+
+split_notice() { # dir color text: what just happened, shown in the preview's label
+  printf ' %s%s%s ' "$2" "$3" "$C_RST" >"$1/notice"
+}
+
+split_view() { # dir -> fzf actions that show the header (with the queue) and the latest notice
+  local dir=$1 f g now fin=0 ready w state col sym=$SYM_PROMPT lines
+  lines=$(<"$dir/head")
+  if [[ -e $dir/qdelay ]]; then
+    g=$(( $(<"$dir/qdelay") * 1000 ))
+    w=$(menu_label_width "${MENU_ITEMS[@]}")
+    now=$(split_now)
+    if [[ -e $dir/done ]]; then fin=$(<"$dir/done"); fi
+    if split_alive "$dir"; then
+      printf -v lines '%s\n%s%s %-*s %s%s' "$lines" "$C_GRN" "$SYM_RUN" "$w" "$(<"$dir/label")" "running" "$C_RST"
+    fi
+    split_queue "$dir"
+    for f in "${QFILES[@]}"; do
+      split_entry "$f" || continue
+      ready=$(( QENTRY[1] + g ))
+      if [[ $f == "${QFILES[0]}" ]] && ! split_alive "$dir"; then
+        if (( fin + g > ready )); then ready=$(( fin + g )); fi
+        state="in $(( (ready - now + 999) / 1000 < 0 ? 0 : (ready - now + 999) / 1000 ))s" col=$C_CYN$C_BLD
+      elif (( now < ready )); then
+        state="undo $(( (ready - now + 999) / 1000 ))s" col=$C_YEL
+      else
+        state=queued col=$C_CYN
+      fi
+      printf -v lines '%s\n%s%s %-*s %s%s' "$lines" "$col" "$sym" "$w" "$(split_label "${QENTRY[0]}")" "$state" "$C_RST"
+      sym=" "
+    done
+    printf -v lines '%s\n%s%s%s' "$lines" "$C_DIM" "Queue: Bksp/Del/Esc" "$C_RST" # always, so the keys are known
+  fi
+  if [[ -e $dir/notice ]]; then printf 'change-preview-label~%s~+' "$(<"$dir/notice")"; fi
+  printf 'change-header:%s' "$lines"
+}
+
+split_post() { # dir actions: sends fzf actions to the menu if it is open (fzf --listen, bash /dev/tcp)
+  local LC_ALL=C port key body=$2
+  port=$(cat -- "$1/port" 2>/dev/null) || return 0
+  key=$(cat -- "$1/apikey" 2>/dev/null) || return 0
+  if ! is_uint "$port"; then return 0; fi
+  ( exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 0
+    printf 'POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: %s\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+      "$key" "${#body}" "$body" >&3
+    read -r -t 2 _ <&3 || true ) 2>/dev/null || true
+}
+
+split_runner() { # dir, in the background: starts the queued commands in order and keeps the menu's view current
+  local dir=$1 f g now fin ready was="" view last=""
+  claim "$dir/runner" "$BASHPID" || return 0
+  while [[ -d $dir ]]; do
+    if split_alive "$dir"; then
+      was=$(<"$dir/label")
+    else
+      if [[ -n $was ]]; then # the command just ended
+        if [[ $(<"$dir/rc") == 0 ]]; then split_notice "$dir" "$C_GRN" "$SYM_OK $was finished"
+        else split_notice "$dir" "$C_RED" "$SYM_ERR $was ended with exit code $(<"$dir/rc")"; fi
+        was=""
+      fi
+      split_queue "$dir"
+      if (( ${#QFILES[@]} == 0 )); then
+        rm -f -- "$dir/runner"
+        split_queue "$dir" # a key may have queued one just now
+        if (( ${#QFILES[@]} == 0 )) || ! claim "$dir/runner" "$BASHPID"; then
+          split_post "$dir" "$(split_view "$dir")"
+          return 0
+        fi
+        continue
+      fi
+      f=${QFILES[0]}
+      g=0 fin=0
+      if [[ -e $dir/qdelay ]]; then g=$(( $(<"$dir/qdelay") * 1000 )); fi
+      if [[ -e $dir/done ]]; then fin=$(<"$dir/done"); fi
+      now=$(split_now)
+      if split_entry "$f"; then
+        ready=$(( QENTRY[1] + g ))
+        if (( fin + g > ready )); then ready=$(( fin + g )); fi
+        if (( now >= ready )) && mv -- "$f" "$dir/started" 2>/dev/null; then # mv fails if it was taken back just now
+          split_start "$dir" "${QENTRY[0]}" "${QENTRY[@]:2}"
+          was=$(<"$dir/label")
+          split_notice "$dir" "$C_GRN" "$SYM_RUN $was started"
+          split_post "$dir" refresh-preview
+        fi
+      fi
+    fi
+    view=$(split_view "$dir")
+    if [[ $view != "$last" ]]; then split_post "$dir" "$view"; last=$view; fi
+    sleep 0.25
+  done
+  rm -f -- "$dir/runner"
+}
+
+split_runner_up() { # dir: makes sure a runner watches the queue
+  if [[ -e $1/runner ]] && kill -0 "$(<"$1/runner")" 2>/dev/null; then return 0; fi
+  rm -f -- "$1/runner"
+  split_runner "$1" </dev/null >/dev/null 2>&1 &
+}
+
+split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." and "queue DIR last|first|all" print fzf actions,
+  # "follow DIR KEY" prints the output, "port DIR" notes fzf's --listen port
+  if [[ $1 == size ]]; then # "size WIDTH", on a resize: the menu keeps its width, the output gets the rest
+    printf 'change-preview-window(right,%s,follow,wrap)' "$(split_pw "$(term_cols)" "$2")"
+    return 0
+  fi
+  local action=$1 dir=$2 key=${3:-} line="" l h f n seq=0
+  local -a gone=()
+  shift 2
+  if [[ $action == port ]]; then printf '%s' "${FZF_PORT:-}" >"$dir/port"; return 0; fi
+  if [[ $action == queue ]]; then # Backspace, Delete, Ctrl-X: take back the last, the first or every queued command
+    split_queue "$dir"
+    if [[ $key == esc ]]; then # Esc: clears the queue like Ctrl-X; with nothing queued, it leaves the menu as always
+      if (( ${#QFILES[@]} == 0 )); then echo abort; return 0; fi
+      key=all
+    fi
+    case $key in
+      last) QFILES=("${QFILES[@]: -1}") ;;
+      first) QFILES=("${QFILES[@]:0:1}") ;;
+    esac
+    for f in "${QFILES[@]}"; do
+      if split_entry "$f" && rm -- "$f" 2>/dev/null; then gone+=("$(split_label "${QENTRY[0]}")"); fi
+    done
+    if (( ${#gone[@]} == 0 )); then
+      split_notice "$dir" "$C_DIM" "The queue is empty"
+    elif [[ $key == all ]]; then
+      printf -v l '%s, ' "${gone[@]}"
+      split_notice "$dir" "$C_YEL" "$SYM_ERR Queue cleared: ${l%, }"
+    else
+      split_notice "$dir" "$C_YEL" "$SYM_ERR ${gone[0]} taken off the queue"
+    fi
+    split_view "$dir"
+    return 0
+  fi
+  shift
+  l=$(split_label "$key")
   if [[ $action == key ]]; then
-    if (( ${#cmd[@]} == 0 )); then echo accept; return 0; fi # typing, pickers and exit: the menu itself handles those
+    if [[ $key != [1-9] ]]; then echo accept; return 0; fi # typing, pickers and exit: the menu itself handles those
+    if [[ -e $dir/qdelay ]]; then
+      split_queue "$dir"
+      if split_alive "$dir" || (( ${#QFILES[@]} )); then
+        mkdir -p -- "$dir/q"
+        if [[ -e $dir/seq ]]; then seq=$(<"$dir/seq"); fi
+        seq=$((seq + 1))
+        echo "$seq" >"$dir/seq"
+        printf -v f '%s/q/%06d' "$dir" "$seq"
+        printf '%s\0' "$key" "$(split_now)" "$@" >"$dir/q/.new" && mv -- "$dir/q/.new" "$f" # whole, or not at all
+        n=$(( ${#QFILES[@]} + 1 ))
+        split_notice "$dir" "$C_CYN" "$SYM_CHG $l queued ($n waiting), Backspace takes it back"
+        split_runner_up "$dir"
+        split_view "$dir"
+        return 0
+      fi
+      split_start "$dir" "$key" "$@"
+      split_notice "$dir" "$C_GRN" "$SYM_RUN $l started"
+      split_runner_up "$dir" # it reports the end
+      printf 'refresh-preview+%s' "$(split_view "$dir")"
+      return 0
+    fi
     if split_alive "$dir"; then
       printf '(%s waits: %s is still running)\n' "$l" "$(<"$dir/label")" >"$dir/note"
       echo refresh-preview
       return 0
     fi
-    rm -f -- "$dir/note" "$dir/rc" "$dir/pid"
-    printf '%s' "$l" >"$dir/label"
-    printf '%s  (%s %s)\n\n' "$l" "$PROG" "${cmd[*]}" >"$dir/out"
-    # stdin and stdout away from fzf, which would otherwise wait for the command to end
-    ( rc=0; bash "$SELF" --color always "$@" "${cmd[@]}" || rc=$?; echo "$rc" >"$dir/rc" ) </dev/null >>"$dir/out" 2>&1 & # || rc: errexit
-    echo $! >"$dir/pid"
+    split_start "$dir" "$key" "$@"
     echo refresh-preview
     return 0
   fi
   # follow: the output so far, then new lines until the command ends
   if [[ ! -e $dir/out ]]; then
+    h=""
+    for f in "${MENU_ITEMS[@]}"; do
+      if [[ ${f%%|*} == "$key" ]]; then h=${f##*|}; fi
+    done
+    if [[ -e $dir/qdelay ]]; then line="Keys pressed while one runs are queued."; else line="While one runs, the others wait."; fi
     printf '%s\n\n%s\n%s\n' "${l:-Repo Manager}${h:+: $h}" "The output of each command appears here." \
-      "Press its key, or Enter on it. While one runs, the others wait."
+      "Press its key, or Enter on it. $line"
     return 0
   fi
   exec 3<"$dir/out"
@@ -2090,15 +2294,29 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   run="$base key $(printf '%q' "$SPLIT_DIR") {1} $qargs"
   status=$(menu_status)
   status=${status/  $SEP  /$'\n'} # on two lines: the menu column stays narrow
+  printf '%s\n%s' "Repo Manager $VERSION" "$(dry_colored "$status")" >"$SPLIT_DIR/head"
   # the menu column is as wide as its longest line, frame included; the output gets the rest, also after a resize
   l=$(text_width "Repo Manager $VERSION" "${status%%$'\n'*}" "${status#*$'\n'}")
   if (( l < w + 3 )); then l=$((w + 3)); fi
+  if (( QUEUE )); then # the queue is shown under the header, and fzf listens for the runner's updates
+    if (( l < w + 10 )); then l=$((w + 10)); fi # "> Label  undo 60s"
+    echo "$QUEUE_DELAY" >"$SPLIT_DIR/qdelay"
+    if [[ ! -e $SPLIT_DIR/apikey ]]; then od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$SPLIT_DIR/apikey"; fi
+    k=$(printf '%q' "$SPLIT_DIR")
+    binds+=(--listen --bind "start:execute-silent($base port $k)"
+            --bind "bspace:transform($base queue $k last)" --bind "del:transform($base queue $k first)"
+            --bind "ctrl-x:transform($base queue $k all)" --bind "esc:transform($base queue $k esc)")
+    if [[ -e $SPLIT_DIR/notice ]]; then binds+=(--preview-label="$(<"$SPLIT_DIR/notice")"); fi
+  else
+    rm -f -- "$SPLIT_DIR/qdelay"
+  fi
   l=$((l + $(split_frame)))
   pw=$(split_pw "$(term_cols)" "$l")
   binds+=(--bind "resize:transform($base size $l)")
   menu_flush
-  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-input --cycle --with-shell='bash -c' \
-          --header="Repo Manager $VERSION"$'\n'"$(dry_colored "$status")" --ansi --expect="${keys}q" \
+  h=$(split_view "$SPLIT_DIR")
+  out=$(FZF_API_KEY=$(cat -- "$SPLIT_DIR/apikey" 2>/dev/null || true) LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse \
+          --no-multi --no-input --cycle --with-shell='bash -c' --header="${h#*change-header:}" --ansi --expect="${keys}q" \
           --preview="$base follow $(printf '%q' "$SPLIT_DIR") {1}" --preview-window="right,$pw,follow,wrap" \
           --bind="enter:transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
   case $rc in
@@ -2111,10 +2329,19 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   MENU_KEY=${k:-${item%% *}}
 }
 
-split_wait() { # before leaving the menu: a command started beside it finishes first
-  if [[ -n $SPLIT_DIR ]] && split_alive "$SPLIT_DIR"; then
-    note "Waiting for $(<"$SPLIT_DIR/label") to finish..."
-    while split_alive "$SPLIT_DIR"; do sleep 0.3; done
+split_wait() { # before leaving the menu: queued commands are dropped, a command started beside it finishes first
+  local f l=""
+  if [[ -z $SPLIT_DIR ]]; then return 0; fi
+  split_queue "$SPLIT_DIR"
+  for f in "${QFILES[@]}"; do
+    if split_entry "$f" && rm -f -- "$f"; then l+="$(split_label "${QENTRY[0]}"), "; fi
+  done
+  if [[ -n $l ]]; then note "Dropped from the queue: ${l%, }"; fi
+  if split_alive "$SPLIT_DIR" || { [[ -e $SPLIT_DIR/runner ]] && kill -0 "$(<"$SPLIT_DIR/runner")" 2>/dev/null; }; then
+    note "Waiting for $(cat -- "$SPLIT_DIR/label" 2>/dev/null || echo the command) to finish..."
+    while split_alive "$SPLIT_DIR" || { [[ -e $SPLIT_DIR/runner ]] && kill -0 "$(<"$SPLIT_DIR/runner")" 2>/dev/null; }; do
+      sleep 0.3
+    done
     cat -- "$SPLIT_DIR/out"
   fi
 }
@@ -2250,10 +2477,10 @@ _repo_manager() {
     2:exclude:remove|2:exclude:rm)
       if [[ -r $cfg ]]; then _repo_manager_match "$cur" < <(jq -r '(.exclusions // [])[]' "$cfg" 2>/dev/null); fi ;;
     2:config:set) mapfile -t COMPREPLY < <(compgen -W 'maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
-           selfUpdate useFzf fzfLayout pruneDirs hostProviders' -- "$cur") ;;
+           selfUpdate useFzf fzfLayout commandQueue queueDelaySeconds pruneDirs hostProviders' -- "$cur") ;;
     3:config:set)
       case ${pos[2]} in
-        includeNestedRepos|selfUpdate|useFzf) mapfile -t COMPREPLY < <(compgen -W 'true false' -- "$cur") ;;
+        includeNestedRepos|selfUpdate|useFzf|commandQueue) mapfile -t COMPREPLY < <(compgen -W 'true false' -- "$cur") ;;
         fzfLayout) mapfile -t COMPREPLY < <(compgen -W 'list split' -- "$cur") ;;
       esac ;;
   esac
@@ -2266,7 +2493,12 @@ EOF
 main() {
   parse_args "$@"
   if [[ $CMD == completion ]]; then completion_script; exit 0; fi # before setup: no app dir, no config, no log
-  if [[ $CMD == __split ]]; then SELF=$(fullpath "$0"); split_helper "${SUBARGS[@]}"; exit 0; fi # internal: the split fzf menu
+  if [[ $CMD == __split ]]; then # fzf reads its output with --ansi
+    SELF=$(fullpath "$0") COLOR_MODE=always
+    setup_ui
+    split_helper "${SUBARGS[@]}"
+    exit 0
+  fi # internal: the split fzf menu
   setup_ui
   require_tools
   ensure_app_dirs

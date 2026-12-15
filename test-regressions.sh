@@ -254,6 +254,50 @@ check "split: busy, first kept"       grep -qF Fetch <(head -n 1 "$SD/out")
 out=$(sp follow "$SD" 1)
 check "split: busy note shown"        grep -qF '(Status waits: Fetch is still running)' <<<"$out"
 check "split: first one finished"     grep -qF '(finished, exit code' <<<"$out"
+# command queue (settings.commandQueue): the helper queues keys while a command runs; a runner starts them in order
+QD=$S/queuedir
+mkdir -p "$QD"
+printf 'Repo Manager\nSources' >"$QD/head"
+echo 1 >"$QD/qdelay"
+out=$(GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1)
+check "queue: idle key starts at once"  grep -qF 'refresh-preview+' <<<"$out"
+check "queue: running shown"           grep -qE 'Fetch +running' <<<"$out"
+out=$(sp key "$QD" 5)
+check "queue: busy key is queued"      grep -qE 'Status +undo 1s' <<<"$out"
+check "queue: notice says so"          grep -qF 'Status queued (1 waiting)' <<<"$out"
+sp key "$QD" 8 >/dev/null
+sp key "$QD" 9 >/dev/null
+check "queue: three waiting"           test "$(find "$QD/q" -name "0*" | wc -l)" = 3
+out=$(sp queue "$QD" last)
+check "queue: Backspace drops the last" grep -qF 'Show sources taken off the queue' <<<"$out"
+out=$(sp queue "$QD" first)
+check "queue: Delete drops the first"  grep -qF 'Status taken off the queue' <<<"$out"
+check "queue: List still waits"        grep -qE 'List +(undo|queued)' <<<"$out"
+for _ in $(seq 60); do if [[ ! -e $QD/runner && -e $QD/rc ]]; then break; fi; sleep 0.25; done
+check "queue: next ran after the first" grep -qF 'List  (repo-manager.sh list)' "$QD/out"
+check "queue: runner reported the end" grep -qF 'List finished' "$QD/notice"
+check "queue: runner gone when idle"   test ! -e "$QD/runner"
+GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1 >/dev/null
+sp key "$QD" 5 >/dev/null
+sp key "$QD" 6 >/dev/null
+out=$(sp queue "$QD" esc)
+check "queue: Esc clears it, stays"    grep -qF 'Queue cleared: Status, Last commit' <<<"$out"
+sp key "$QD" 7 >/dev/null
+out=$(sp queue "$QD" all)
+check "queue: Ctrl-X clears it"        grep -qF 'Queue cleared: Report' <<<"$out"
+check "queue: nothing left"            test -z "$(find "$QD/q" -name "0*")"
+check "queue: Esc, empty, exits"      test "$(sp queue "$QD" esc)" = abort
+out=$(sp queue "$QD" all)
+check "queue: empty queue is said"     grep -qF 'The queue is empty' <<<"$out"
+check "queue: key hint while empty"   grep -qF 'Queue: Bksp/Del/Esc' <<<"$out"
+rm -f "$QD/qdelay"
+check "queue: off, busy key waits"     test "$(sp key "$QD" 5)" = refresh-preview
+for _ in $(seq 60); do if [[ ! -e $QD/runner ]] && ! pgrep -f "$QD" >/dev/null; then break; fi; sleep 0.25; done
+check "commandQueue: bad value"        test "$(run config set commandQueue yes >/dev/null 2>&1; echo $?)" = 64
+check "queueDelaySeconds: out of range" test "$(run config set queueDelaySeconds 61 >/dev/null 2>&1; echo $?)" = 64
+run config set queueDelaySeconds 5 >/dev/null 2>&1
+check "queueDelaySeconds: saved"       test "$(jq .settings.queueDelaySeconds "$REPO_MANAGER_HOME/config.json")" = 5
+check "completion: queue keys"         test "$(comp config set queueD)" = queueDelaySeconds
 check "fzfLayout: bad value rejected" test "$(run config set fzfLayout grid >/dev/null 2>&1; echo $?)" = 64
 run config set fzfLayout split >/dev/null 2>&1
 check "fzfLayout: saved"              test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = split

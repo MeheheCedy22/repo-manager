@@ -99,6 +99,15 @@ From the menu you can also add sources (a short form: directory with Tab complet
 
 In the split layout (`l` in the settings switches it), each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. The menu column is just wide enough for its text and the output takes the rest of the terminal, also after the window is resized. Esc waits for a running command to finish before it exits.
 
+**Command queue** (opt-in, split layout only: `config set commandQueue true`, or `k` in the settings). Keys pressed while a command runs are queued instead of refused. The queue is shown under the menu's header, and the top of the output pane says what just happened (queued, taken back, started, finished), in color:
+
+- a new entry can be taken back for `queueDelaySeconds` (default 3, `w` in the settings), shown as `undo 3s`;
+- when the running command ends, the next one starts after the same delay, counting down `in 3s`, so you can read the output or take it back;
+- **Backspace** takes back the last queued command, **Delete** the next one, **Esc** or **Ctrl-X** clears the queue;
+- Esc with nothing queued leaves the menu as always, after the running command ends.
+
+Commands keep the options (sources, dry run, ...) they were queued with. The live countdown uses fzf's `--listen` and bash's `/dev/tcp`; where bash lacks `/dev/tcp`, the queue still runs, but the view only changes when you press a key.
+
 ![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
 
 Without `fzf`:
@@ -115,7 +124,7 @@ When the menu starts it checks for a new version of repo-manager by fast-forward
 
 Everything lives in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`):
 
-- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `useFzf`, `fzfLayout`, `pruneDirs`, `hostProviders`)
+- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `useFzf`, `fzfLayout`, `commandQueue`, `queueDelaySeconds`, `pruneDirs`, `hostProviders`)
 - `state.json`: last known state per repo and branch
 - `logs/`: the 5 newest run logs
 - `lock/`: present while a fetch, pull, push or sync is running
