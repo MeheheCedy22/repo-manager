@@ -106,6 +106,7 @@ DEPTH=$DEF_DEPTH
 JOBS=$DEF_JOBS
 NET_TIMEOUT=$DEF_TIMEOUT
 INCLUDE_NESTED=0
+SELF_UPDATE=1
 SSH_OPTS=$DEF_SSH_OPTS
 PRUNE_DIRS=()
 EXCLUSIONS=()
@@ -191,6 +192,10 @@ REPOSITORY COMMANDS  (every branch of every discovered repository)
   list      list discovered repositories
   report    last known state from state.json (no git calls)
 
+OTHER COMMANDS
+  self-update  fast-forward the git clone this script runs from; also checked
+               when the menu starts (config set selfUpdate false turns that off)
+
 CONFIGURATION COMMANDS
   source                       directories that are scanned for repositories
     add NAME PATH [-d DEPTH]   add a source; PATH may be relative or start
@@ -219,6 +224,7 @@ CONFIGURATION COMMANDS
       networkTimeoutSeconds N    timeout for network git calls, >= 5
       includeNestedRepos BOOL    true or false
       sshOptions TEXT            options added to every ssh call
+      selfUpdate BOOL            check for updates when the menu starts
 
 OPTIONS
   -s, --source NAME    only this configured source (repeatable)
@@ -435,13 +441,16 @@ load_config() {
   config_ensure
   mapfile -t v < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" '
     (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
-                          (.includeNestedRepos // false), (.sshOptions // $s) ] | .[] | tostring' "$CONFIG_FILE")
+                          (.includeNestedRepos // false), (.sshOptions // $s),
+                          (if .selfUpdate == false then "false" else "true" end) ] | .[] | tostring' "$CONFIG_FILE")
   DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
   in_range "$DEPTH" 0 20 || die "config: settings.maxDepth must be an integer 0-20"
   in_range "$JOBS" 1 64 || die "config: settings.jobs must be an integer 1-64"
   in_range "$NET_TIMEOUT" 5 86400 || die "config: settings.networkTimeoutSeconds must be an integer >= 5"
   INCLUDE_NESTED=0
   if [[ ${v[3]} == true ]]; then INCLUDE_NESTED=1; fi
+  SELF_UPDATE=1
+  if [[ ${v[5]} == false ]]; then SELF_UPDATE=0; fi
 
   if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
 
@@ -1323,6 +1332,57 @@ cmd_report() {
   note "state last updated: $(jq -r '.lastUpdated // "never"' "$STATE_FILE")"
 }
 
+# ------------------------------------------------------------------ self-update
+su_skip() { # mode message: only an explicit self-update reports why nothing was updated
+  if [[ $1 == manual ]]; then err "self-update: $2"; EXIT_CODE=1; fi
+}
+
+self_update() { # auto|manual: fast-forwards the git clone this script lives in, then exits so the new version runs next time
+  local mode=$1 f=${BASH_SOURCE[0]} l dir top b up remote reason counts ahead behind old new out
+  local W_PATH W_HOST="" NET_TIMEOUT=$NET_TIMEOUT # for git_net; no host, so no per-host slots or marks
+  local -a W_REMOTES=()
+  while [[ -L $f ]]; do # installed as a symlink: follow it to the clone
+    l=$(readlink "$f")
+    if [[ $l == /* || $f != */* ]]; then f=$l; else f=${f%/*}/$l; fi
+  done
+  dir=.
+  if [[ $f == */* ]]; then dir=${f%/*}; fi
+  if ! top=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) ||
+     ! git -C "$dir" ls-files --error-unmatch -- "${f##*/}" >/dev/null 2>&1; then
+    su_skip "$mode" "$f is not part of a git clone (install it with git clone to update this way)"; return 0
+  fi
+  W_PATH=$top
+  if ! b=$(git -C "$top" symbolic-ref --short -q HEAD); then su_skip "$mode" "$top is on a detached HEAD"; return 0; fi
+  if ! up=$(git -C "$top" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null); then
+    su_skip "$mode" "branch $b in $top has no upstream"; return 0
+  fi
+  remote=$(git -C "$top" config --get "branch.$b.remote" || true)
+  if [[ -z $remote || $remote == . ]]; then su_skip "$mode" "branch $b in $top tracks a local branch"; return 0; fi
+  reason=$(w_block_reason "$top")
+  if [[ -n $reason ]]; then su_skip "$mode" "$top has $reason; not updated"; return 0; fi
+  if (( DRY_RUN )); then note "self-update: would fetch $remote and fast-forward $b in $top"; return 0; fi
+  if [[ $mode == auto ]]; then NET_TIMEOUT=5; fi # the menu should not wait long when offline
+  git_net fetch --quiet "$remote"
+  if (( NET_RC )); then su_skip "$mode" "fetch failed: $(classify_git_error "$NET_RC" "$NET_OUT")"; return 0; fi
+  if ! counts=$(git -C "$top" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null); then
+    su_skip "$mode" "cannot compare $b with $up"; return 0
+  fi
+  read -r ahead behind <<<"$counts"
+  if (( behind == 0 )); then
+    if [[ $mode == manual ]]; then note "self-update: $PROG $VERSION is up to date"; fi
+    return 0
+  fi
+  if (( ahead > 0 )); then su_skip "$mode" "$top has $ahead local commit(s) that $up does not; not updated"; return 0; fi
+  old=$(git -C "$top" rev-parse --short HEAD)
+  if ! out=$(git -C "$top" merge --ff-only --quiet '@{u}' 2>&1); then
+    su_skip "$mode" "fast-forward failed: ${out%%$'\n'*}"; return 0
+  fi
+  # git replaces files rather than rewriting them, so this running shell keeps reading the old script safely
+  new=$(sed -n 's/^readonly VERSION="\(.*\)"$/\1/p' "$f" 2>/dev/null || true)
+  note "$PROG updated: $VERSION -> ${new:-?} ($old..$(git -C "$top" rev-parse --short HEAD)). Run it again to use the new version."
+  exit 0
+}
+
 # ------------------------------------------------------------------ configuration commands
 source_add_impl() { # name path depth
   local name=$1 path=$2 depth=$3 abs
@@ -1429,6 +1489,9 @@ cmd_config() {
                    [[ $val == true || $val == false ]] || usage_err "includeNestedRepos must be true or false"
                    json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.includeNestedRepos = $v' ;;
         sshOptions) json_edit "$CONFIG_FILE" --arg v "$val" '.settings.sshOptions = $v' ;;
+        selfUpdate)
+                   [[ $val == true || $val == false ]] || usage_err "selfUpdate must be true or false"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.selfUpdate = $v' ;;
         *) usage_err "unknown setting: $key" ;;
       esac
       note "Set $key = $val" ;;
@@ -1456,6 +1519,7 @@ MENU_ITEMS=(
   "a|Add source|add a directory to scan"
   "-|Options|"
   "d|Dry run|turn on or off"
+  "u|Self-update|update repo-manager from its git clone, then exit"
   "0|Exit|"
 )
 MENU_KEY=""
@@ -1521,7 +1585,7 @@ menu_hint_row() { # key label key label ...
 menu_hints() { # short enough that the output of the last command stays on screen
   echo
   menu_status_line
-  menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list
+  menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list u update
   menu_hint_row 9 sources r rescan s select e enable a add d "dry run" Enter menu 0 exit
 }
 
@@ -1698,6 +1762,8 @@ menu_add_source() {
 
 interactive_menu() {
   local full=1
+  load_config
+  if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
   if fzf_usable; then FZF_OK=1; fi
   while true; do
@@ -1726,6 +1792,7 @@ interactive_menu() {
       e) menu_enable_sources ;;
       a) menu_add_source ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
+      u) menu_head "Self-update"; self_update manual ;; # exits after an update, so the new version is started next
       none) ;;
       *) printf '  %sUnknown key. Enter opens the menu.%s\n' "$C_YEL" "$C_RST" ;;
     esac
@@ -1801,6 +1868,7 @@ main() {
     config) cmd_config ;;
     help) usage ;;
     version) echo "$PROG $VERSION" ;;
+    self-update) load_config; self_update manual ;;
     *) usage_err "unknown command: $CMD" ;;
   esac
   return 0

@@ -2,10 +2,12 @@
 # Regression checks. Everything happens in a throwaway temp dir: HOME is redirected too,
 # so ~/.repo-manager, ~/.gitconfig and your repositories are never touched.
 set -u
-TOOL=$(cd -- "$(dirname -- "$0")" && pwd)/repo-manager.sh
 S=$(mktemp -d) || exit 1
 trap 'rm -rf -- "$S"' EXIT
 S=$(cd -- "$S" && pwd -P) || exit 1 # the tool logs physical paths
+# a copy outside any git clone: the real one would self-update this checkout from its remote when the menu starts
+cp -- "$(cd -- "$(dirname -- "$0")" && pwd)/repo-manager.sh" "$S/repo-manager.sh" || exit 1
+TOOL=$S/repo-manager.sh
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE XDG_CONFIG_HOME
 export HOME=$S REPO_MANAGER_HOME=$S/home TMPDIR=$S GIT_CONFIG_NOSYSTEM=1
 git config --global user.name test
@@ -272,6 +274,46 @@ git init -q "$S/meta/c"
 out=$(run status -p "$S/meta" 2>/dev/null)
 check "repo lines: inner columns line up" test "$(grep '\[' <<<"$out" | awk -F'·' '{ print length($1) "," length($2) }' | sort -u | wc -l)" = 1
 
+# --- self-update: fast-forwards the clone the script runs from (followed through a symlink), then exits
+export REPO_MANAGER_HOME=$S/suapp
+git init -q --bare "$S/su-remote.git"
+git -C "$S/su-remote.git" symbolic-ref HEAD refs/heads/main
+git clone -q "$S/su-remote.git" "$S/su-dev" 2>/dev/null
+git -C "$S/su-dev" checkout -q -b main
+cp "$TOOL" "$S/su-dev/repo-manager.sh"
+echo notes >"$S/su-dev/notes.txt"
+git -C "$S/su-dev" add repo-manager.sh notes.txt
+git -C "$S/su-dev" commit -qm v1
+git -C "$S/su-dev" push -q origin main
+git clone -q "$S/su-remote.git" "$S/su-inst"
+mkdir -p "$S/su-bin"
+ln -s "$S/su-inst/repo-manager.sh" "$S/su-bin/repo-manager"
+su_release() { # version: a new commit on the remote
+  sed -i.bak "s/^readonly VERSION=.*/readonly VERSION=\"$1\"/" "$S/su-dev/repo-manager.sh"
+  rm -f "$S/su-dev/repo-manager.sh.bak"
+  git -C "$S/su-dev" commit -qam "v$1"
+  git -C "$S/su-dev" push -q origin main
+}
+su_run() { bash "$S/su-bin/repo-manager" --color never "$@" 2>&1; }
+out=$(su_run self-update)
+check "self-update: up to date"       grep -q 'is up to date' <<<"$out"
+su_release 9.0.0
+out=$(su_run self-update -n)
+check "self-update: dry run, no fetch" test "$(git -C "$S/su-inst" rev-parse origin/main)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+out=$(su_run self-update)
+check "self-update: exit 0"           test $? = 0
+check "self-update: says so"          grep -q 'updated: .* -> 9.0.0' <<<"$out"
+check "self-update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+su_release 9.1.0
+echo local >>"$S/su-inst/notes.txt"
+out=$(su_run self-update)
+check "self-update: dirty: exit 1"    test $? = 1
+check "self-update: dirty: says why"  grep -q 'uncommitted change' <<<"$out"
+check "self-update: dirty: not moved" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+git -C "$S/su-inst" checkout -q -- notes.txt
+out=$(bash "$TOOL" self-update 2>&1)
+check "self-update: not a clone"      grep -q 'not part of a git clone' <<<"$out"
+
 # --- list, source list and branch lines: each column is as wide as its longest value
 git init -q "$S/rep2/x"
 run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1
@@ -344,7 +386,7 @@ if command -v python3 >/dev/null; then
   cd "$W" || exit 1
   out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
-  check "menu: one column"              test "$(items "$out")" = 15
+  check "menu: one column"              test "$(items "$out")" = 16
   check "menu: hints at adding a source" has 'No sources yet' "$out"
   out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
@@ -383,7 +425,7 @@ if command -v python3 >/dev/null; then
   check "keys: screen is never cleared" hasnt $'\e[2J' "$out"
   check "keys: no Press Enter"          hasnt 'Press Enter' "$out"
   out=$(plain_menu '\n' ^ 0)
-  check "keys: Enter shows the full menu" test "$(items "$out")" = 30
+  check "keys: Enter shows the full menu" test "$(items "$out")" = 32
   out=$(plain_menu d ^ 0)
   check "keys: d shows dry run on"      has 'Dry run: on' "$out"
   out=$(plain_menu x ^ 0)
@@ -407,6 +449,22 @@ if command -v python3 >/dev/null; then
   out=$(GIT_SSH_COMMAND='sleep 1 #' plain_menu 1 2 ^ 0)
   check "keys: fetch ran"               test "$(heads Fetch "$out")" = 1
   check "keys: early key was forgotten" test "$(heads Pull "$out")" = 0
+
+  # --- the menu checks for an update when it starts, and exits after one
+  out=$(TOOL=$S/su-bin/repo-manager plain_menu 0)
+  check "menu update: says so"          grep -q 'updated: 9.0.0 -> 9.1.0' <<<"$out"
+  check "menu update: menu not shown"   test "$(items "$out")" = 0
+  check "menu update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+  su_release 9.2.0
+  REPO_MANAGER_HOME=$S/suapp run config set selfUpdate false >/dev/null 2>&1
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu 0)
+  check "menu update: can be turned off" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+  check "menu update: menu shown"       test "$(items "$out")" = 16
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u)
+  check "menu u: updates even when off" grep -q 'updated: 9.1.0 -> 9.2.0' <<<"$out"
+  check "menu u: clone moved"           test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u ^ 0)
+  check "menu u: up to date, menu stays" grep -q 'is up to date' <<<"$out"
 
   # --- select sources, built-in picker
   export REPO_MANAGER_HOME=$S/pickapp
@@ -498,7 +556,7 @@ if command -v python3 >/dev/null; then
   chmod +x "$S/fakebin/fzf"
   out=$(PATH=$S/fakebin:$PATH menu ^ 0)
   check "fzf fails: exit 0"             test $? = 0
-  check "fzf fails: built-in menu"      test "$(items "$out")" = 15
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 16
 
   # --- real fzf, with options like the ones people set globally
   MY_FZF='--style full --height 75% --layout reverse --multi --border'
