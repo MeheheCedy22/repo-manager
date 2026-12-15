@@ -240,6 +240,9 @@ mkdir -p "$SD"
 sp() { timeout 30 bash "$TOOL" -- __split "$@"; }
 check "split: hint before any command" grep -qF 'output of each command appears here' <(sp follow "$SD" 5)
 check "split: typing keys leave fzf"  test "$(sp key "$SD" s)" = accept
+# no terminal here (setsid), so the width comes from FZF_COLUMNS
+check "split: resize keeps the menu"  test "$(FZF_COLUMNS=120 setsid -w bash "$TOOL" -- __split size 34 </dev/null)" = 'change-preview-window(right,86,follow,wrap)'
+check "split: preview keeps a third"  test "$(FZF_COLUMNS=60 setsid -w bash "$TOOL" -- __split size 50 </dev/null)" = 'change-preview-window(right,20,follow,wrap)'
 check "split: a command starts"       test "$(sp key "$SD" 5)" = refresh-preview
 out=$(sp follow "$SD" 5)
 check "split: followed to the end"    grep -qF '(finished, exit code 0)' <<<"$out"
@@ -374,6 +377,7 @@ check "list: columns line up"         test "$(grep -o '^[^/]* /' <<<"$out" | awk
 check "list: no padding past the longest" grep -q '^a-source-name-longer-than-14 /' <<<"$out"
 out=$(run source list 2>/dev/null)
 check "source list: columns line up"  test "$(awk '{ print index($0, "/") }' <<<"${out//PATH/\/}" | sort -u | wc -l)" = 1
+check "source list: default depth shown" grep -qE '^a-source-name-longer-than-14 +true +[0-9]+ \(default\) ' <<<"$out"
 repo longbranch
 behind_branch "$S/longbranch/r" feature/a-branch-name-longer-than-24
 out=$(run status -p "$S/longbranch" 2>/dev/null)
@@ -443,21 +447,28 @@ if command -v python3 >/dev/null; then
   check "menu: hints at adding a source" has 'No sources yet' "$out"
   out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
-  check "menu: shows the full path"     has "Full path: $S/rel/other/code" "$out"
+  check "menu: shows the full path"     has "      $S/rel/other/code" "$out"
   check "menu: back after adding"       at_prompt "$out"
   plain_menu a '../other/co\t' '\n' '\x15tabbed\n' '3\n' ^ 0 >/dev/null
   check "menu: Tab completion, own name" test "$(src tabbed)" = "$S/rel/other/code"
   check "menu: depth saved"             test "$(jq '.sources[] | select(.name == "tabbed") | .maxDepth' "$REPO_MANAGER_HOME/config.json")" = 3
   before=$(cksum <"$REPO_MANAGER_HOME/config.json")
-  out=$(plain_menu a './does-not-exist\n' ^ 0)
-  check "menu: bad directory is reported" has 'directory does not exist' "$out"
-  check "menu: back after bad directory" at_prompt "$out"
-  out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
-  check "menu: taken name is reported"  has 'already exists' "$out"
-  check "menu: back after taken name"   at_prompt "$out"
-  out=$(plain_menu a '../other/code\n' '\x15bad name\n' '\n' ^ 0)
-  check "menu: bad name is reported"    has 'source name may only' "$out"
-  check "menu: back after bad name"     at_prompt "$out"
+  out=$(plain_menu a './does-not-exist\n' '\x1b' ^ 0)
+  check "menu: bad directory is reported" has 'No such directory: ./does-not-exist' "$out"
+  check "menu: Esc goes back"           at_prompt "$out"
+  out=$(plain_menu a '../other/code\n' '\n' '\x1b' ^ 0)
+  check "menu: taken name is reported"  has 'already a source named code' "$out"
+  check "menu: Esc after taken name"    at_prompt "$out"
+  out=$(plain_menu a '../other/code\n' '\x15bad name\n' '\x1b' ^ 0)
+  check "menu: bad name is reported"    has 'Use only letters' "$out"
+  check "menu: Esc after bad name"      at_prompt "$out"
+  out=$(plain_menu a '../other/code\n' '\x15x\n' '99\n' '\x1b' ^ 0)
+  check "menu: bad depth is reported"   has 'number from 0 to 20' "$out"
+  out=$(plain_menu a '../oth\x1b' ^ 0)
+  check "menu: Esc while typing goes back" at_prompt "$out"
+  out=$(plain_menu c 2 '\x1b' ^ 0)
+  check "menu: Esc in a settings prompt" at_prompt "$out"
+  check "menu: Esc saves nothing"       test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   plain_menu d ^ a '../other/dashdir\n' '\n' '\n' ^ 0 >/dev/null
   check "menu: dry run saves nothing"   test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   plain_menu a '\n' ^ 0 >/dev/null

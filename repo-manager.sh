@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.3.1"
+readonly VERSION="2.4.1"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -109,7 +109,7 @@ INCLUDE_NESTED=0
 SELF_UPDATE=1
 USE_FZF=1
 FZF_LAYOUT=list
-SPLIT_DIR="" # the split menu's run outputs
+SPLIT_DIR="" # the menu's temp files: inputrc, and the split menu's run outputs
 SELF="" # this script, as a full path
 SSH_OPTS=$DEF_SSH_OPTS
 PRUNE_DIRS=()
@@ -119,7 +119,7 @@ declare -A HOST_PROVIDERS=()
 TIMEOUT_BIN=""
 
 # ------------------------------------------------------------------ UI
-C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST=''
+C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST='' C_DRY=''
 E_RED='' E_YEL='' E_RST=''
 SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...'
 
@@ -132,6 +132,7 @@ setup_ui() {
   if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
     if [[ -t 1 || $COLOR_MODE == always ]]; then
       C_RED=$'\e[31m' C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_CYN=$'\e[36m' C_DIM=$'\e[2m' C_BLD=$'\e[1m' C_RST=$'\e[0m'
+      C_DRY=$'\e[1;35m' # dry run: its own color, bold magenta
     fi
     if [[ -t 2 || $COLOR_MODE == always ]]; then
       E_RED=$'\e[31m' E_YEL=$'\e[33m' E_RST=$'\e[0m'
@@ -769,7 +770,7 @@ w_event() { # level branch action message [shown] ; levels: info out plan act wa
   printf '%s\t%s\t%s\t%s\n' "$level" "$branch" "$action" "$msg" >>"$W_EV"
   if [[ $level == info ]] && (( ! VERBOSE )); then return 0; fi
   case $level in
-    act) col=$C_GRN ;; plan) col=$C_CYN ;; warn) col=$C_YEL ;; error) col=$C_RED ;; info) col=$C_DIM ;;
+    act) col=$C_GRN ;; plan) col=$C_DRY ;; warn) col=$C_YEL ;; error) col=$C_RED ;; info) col=$C_DIM ;;
   esac
   if [[ -n $branch ]]; then
     printf '    %-*s %s%s%s\n' "$W_BW" "$branch" "$col" "$msg" "$C_RST" >>"$W_BODY"
@@ -1195,7 +1196,7 @@ cmd_repos() {
   TMP=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman.XXXXXX") || die "cannot create temp dir"
   NEXT=0
   log INFO "run: cmd=$CMD repos=$TOTAL jobs=$JOBS dry_run=$DRY_RUN"
-  if (( ! JSON )) && (( DRY_RUN )); then printf '%s(dry run: no network access, nothing will be changed)%s\n' "$C_CYN" "$C_RST"; fi
+  if (( ! JSON )) && (( DRY_RUN )); then printf '%s(dry run: no network access, nothing will be changed)%s\n' "$C_DRY" "$C_RST"; fi
 
   PROV_W=0 PROTO_W=0 # provider and protocol columns inside [..], read by the workers
   if (( ! JSON )); then
@@ -1455,7 +1456,10 @@ cmd_source() {
       if (( JSON )); then jq '.sources' "$CONFIG_FILE"; return 0; fi
       local n p d e ex full line wn=4 we=7 wd=5 # header widths: NAME ENABLED DEPTH
       local -a rows=()
-      mapfile -t rows < <(jq -r '.sources[] | [.name, .path, ((.maxDepth // null) | tostring | sub("^null$"; "default")), (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
+      # a source without its own depth shows the default from settings.maxDepth, marked as such
+      mapfile -t rows < <(jq -r --argjson d "$DEF_DEPTH" '((.settings // {}).maxDepth // $d) as $def | .sources[] |
+        [.name, .path, (if .maxDepth == null then "\($def) (default)" else (.maxDepth | tostring) end),
+         (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
       # each column is as wide as its longest value or header
       for line in "${rows[@]}"; do
         IFS=$'\t' read -r n p d e <<<"$line"
@@ -1569,6 +1573,11 @@ FZF_OK=0
 MENU_COLS=80 # every menu screen fits in this many columns; longer values are cut
 
 menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
+text_width() { # texts -> the longest one's length in characters (in the user's locale)
+  local LC_ALL=$USER_LC_ALL t m=0
+  for t; do if (( ${#t} > m )); then m=${#t}; fi; done
+  printf '%s' "$m"
+}
 fit() { # text max -> text, cut to max characters with an ellipsis (counted in the user's locale, not in bytes)
   local LC_ALL=$USER_LC_ALL t=$1
   if (( ${#t} > $2 )); then t=${t:0:$2-${#SYM_MORE}}$SYM_MORE; fi
@@ -1624,8 +1633,12 @@ menu_status() { # plain text: what the next command runs on, and whether it is a
 
 menu_status_line() {
   local col=$C_DIM
-  if (( DRY_RUN )) || (( ${#SRC_LINES[@]} == 0 )); then col=$C_YEL; fi
-  printf '  %s%s%s\n' "$col" "$(menu_status)" "$C_RST"
+  if (( ${#SRC_LINES[@]} == 0 )); then col=$C_YEL; fi
+  printf '  %s%s%s\n' "$col" "$(dry_colored "$(menu_status)" "$col")" "$C_RST"
+}
+
+dry_colored() { # status text [color after it] -> the text with "Dry run: on" in the dry-run color
+  printf '%s' "${1/Dry run: on/$C_RST$C_DRY"Dry run: on"$C_RST${2:-}}"
 }
 
 menu_print() { # the full menu, when fzf is not usable or turned off
@@ -1671,7 +1684,7 @@ menu_fzf() { # header, then items (key|label|text) -> MENU_KEY ("none" = cancell
     keys+=$k,
   done
   menu_flush
-  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle \
+  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle --ansi \
           --header="$header" --expect="${keys}q" <<<"${input%$'\n'}") || rc=$?
   case $rc in
     0) ;;
@@ -1795,30 +1808,66 @@ menu_rescan() { # finds repositories added to or removed from the sources and re
   if (( n == 0 )); then printf '  No new or removed repositories.\n'; fi
 }
 
-menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab completion
+menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab completion; non-zero on Esc or Ctrl-D
+  local rc=$SPLIT_DIR/inputrc user=${INPUTRC:-$HOME/.inputrc}
+  if [[ -n $SPLIT_DIR && ! -e $rc ]]; then # the user's own inputrc, plus a lone Esc ending the line with ^] (not in vi mode)
+    if [[ ! -r $user ]]; then user=/etc/inputrc; fi
+    { if [[ -r $user ]]; then printf '$include %s\n' "$user"; fi
+      printf '%s\n' 'set keyseq-timeout 150' '$if mode=emacs' '"\e": "\C-e\C-u\C-v\C-]\C-m"' '$endif'; } >"$rc"
+  fi
   # readline needs the user's locale: under LC_ALL=C it garbles non-ASCII paths
-  LC_ALL=$USER_LC_ALL read -e -r -i "${2:-}" -p "$1" REPLY
+  LC_ALL=$USER_LC_ALL INPUTRC=$rc read -e -r -i "${2:-}" -p "$1" REPLY || return 1
+  if [[ $REPLY == *$'\035' ]]; then
+    REPLY=""
+    printf '\e[A\r\e[K' # erase the line that shows ^]
+    return 1
+  fi
 }
 
-menu_add_source() {
-  local abs name depth
+menu_step() { printf '  %s%s/3%s %-14s%s%s%s\n' "$C_CYN" "$1" "$C_RST" "$2" "$C_DIM" "$3" "$C_RST"; } # n title hint
+menu_warn() { printf '      %s%s%s\n' "$C_YEL" "$(fit "$1" $((MENU_COLS - 6)))" "$C_RST"; }
+
+menu_add_source() { # a short form: directory, name, depth; Esc goes back at every step
+  local abs name depth line w=14 dir="" taken=" "
+  for line in "${SRC_LINES[@]}"; do taken+="${line%%$'\t'*} "; done
   menu_head "Add source"
-  printf '  %s%s%s\n' "$C_DIM" "$(fit "Relative paths start at $PWD" $((MENU_COLS - 2)))" "$C_RST"
-  printf '  %sTab completes, empty cancels.%s\n\n' "$C_DIM" "$C_RST"
-  menu_ask '  Directory: ' || return 0
-  if [[ -z $REPLY ]]; then return 0; fi
-  if ! abs=$(abspath "$REPLY"); then err "directory does not exist: $REPLY"; return 0; fi
-  printf '  Full path: %s\n' "$abs"
+  printf '  %s%s%s\n\n' "$C_DIM" "Esc goes back $SEP Tab completes $SEP arrow keys move the cursor" "$C_RST"
+  menu_step 1 "Directory" "$(fit "relative to ${PWD/#"$HOME"/\~}" $((MENU_COLS - w - 7)))"
+  while true; do
+    menu_ask "      $SYM_PROMPT " "$dir" || return 0
+    dir=$REPLY
+    if [[ -z $dir ]]; then return 0; fi
+    if abs=$(abspath "$dir" 2>/dev/null); then break; fi
+    menu_warn "No such directory: $dir"
+  done
+  printf '      %s%s%s\n' "$C_DIM" "$(fit "$abs" $((MENU_COLS - 6)))" "$C_RST"
   name=${abs##*/}
-  menu_ask '  Name: ' "${name//[^A-Za-z0-9._-]/_}" || return 0
-  name=$REPLY
-  menu_ask "  Search depth (empty = $DEPTH): " || return 0
-  depth=$REPLY
+  name=${name//[^A-Za-z0-9._-]/_}
+  menu_step 2 "Name" "letters, digits, '.', '_' and '-'"
+  while true; do
+    menu_ask "      $SYM_PROMPT " "$name" || return 0
+    name=$REPLY
+    if [[ ! $name =~ ^[A-Za-z0-9._-]+$ ]]; then
+      menu_warn "Use only letters, digits, '.', '_' and '-'."
+    elif [[ $taken == *" $name "* ]]; then
+      menu_warn "There is already a source named $name."
+    else
+      break
+    fi
+  done
+  menu_step 3 "Search depth" "0-20, empty uses the default ($DEPTH)"
+  while true; do
+    menu_ask "      $SYM_PROMPT " || return 0
+    depth=$REPLY
+    if [[ -z $depth ]] || in_range "$depth" 0 20; then break; fi
+    menu_warn "Enter a number from 0 to 20, or nothing."
+  done
+  echo
   if (( DRY_RUN )); then
-    printf '  %sDry run: would add source %s -> %s%s\n' "$C_CYN" "$name" "$abs" "$C_RST"
+    printf '  %sDry run: would add source %s -> %s%s\n' "$C_DRY" "$name" "$abs" "$C_RST"
     return 0
   fi
-  # subshell: a rejected name must not close the menu
+  # subshell: a rejected value must not close the menu
   if ( source_add_impl "$name" "$abs" "$depth" ) && (( ${#FILTER_SOURCES[@]} )); then FILTER_SOURCES+=("$name"); fi
 }
 
@@ -1838,7 +1887,7 @@ SETTING_ITEMS=(
 
 menu_save() { # what to run, as words: shows it in a dry run; a subshell, because a rejected value must not close the menu
   if (( DRY_RUN )); then
-    printf '  %sDry run: would run %s %s%s\n' "$C_CYN" "$PROG" "$*" "$C_RST"
+    printf '  %sDry run: would run %s %s%s\n' "$C_DRY" "$PROG" "$*" "$C_RST"
     return 0
   fi
   case $1 in
@@ -1932,7 +1981,36 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
 # (split_helper), so moving the cursor or redrawing the preview never interrupts them; while one runs, no other starts.
 split_alive() { [[ -e $1/pid && ! -e $1/rc ]] && kill -0 "$(<"$1/pid")" 2>/dev/null; } # dir: a command is running
 
+split_frame() { # columns fzf adds around the menu text, preview pane included, for the user's FZF_DEFAULT_OPTS
+  # shortcut: sizes measured with fzf 0.75 (default look 7, --border +4, --style full or --list-border +3,
+  # --margin/--padding 1 +2); other looks may cut a character or leave a gap: measure and add them here
+  local o=" ${FZF_DEFAULT_OPTS:-} " n=7
+  if [[ -n ${FZF_DEFAULT_OPTS_FILE:-} && -r $FZF_DEFAULT_OPTS_FILE ]]; then o+=" $(<"$FZF_DEFAULT_OPTS_FILE") "; fi
+  if [[ $o == *" --border"[\ =]* && $o != *" --border"[\ =]none* ]]; then n=$((n + 4)); fi
+  if [[ $o == *" --style"[\ =]full* || $o == *" --list-border"[\ =]* && $o != *" --list-border"[\ =]none* ]]; then n=$((n + 3)); fi
+  if [[ $o == *" --margin"[\ =]* ]]; then n=$((n + 2)); fi
+  if [[ $o == *" --padding"[\ =]* ]]; then n=$((n + 2)); fi
+  printf '%s' "$n"
+}
+
+term_cols() { # the terminal's width (FZF_COLUMNS leaves out fzf's own border), 80 if unknown
+  local c
+  c=$(stty size 2>/dev/null </dev/tty || true)
+  c=${c#* }
+  if is_uint "$c" && (( c > 0 )); then printf '%s' "$c"; else printf '%s' "${FZF_COLUMNS:-80}"; fi
+}
+
+split_pw() { # columns menu-width -> preview width: the rest, but at least a third of the screen
+  local pw=$(( $1 - $2 )) min=$(( $1 / 3 ))
+  if (( pw < min )); then pw=$min; fi
+  printf '%s' "$pw"
+}
+
 split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." prints fzf actions; "follow DIR KEY" prints the output
+  if [[ $1 == size ]]; then # "size WIDTH", on a resize: the menu keeps its width, the output gets the rest
+    printf 'change-preview-window(right,%s,follow,wrap)' "$(split_pw "$(term_cols)" "$2")"
+    return 0
+  fi
   local action=$1 dir=$2 key=$3 line="" item k l h
   local -a cmd=()
   shift 3
@@ -2010,14 +2088,17 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
     fi
   done
   run="$base key $(printf '%q' "$SPLIT_DIR") {1} $qargs"
-  status=$(menu_status) # on two lines: the menu column is narrow
-  # the menu column keeps about 34 columns (with the pane border), the output gets the rest
-  pw=$(stty size </dev/tty 2>/dev/null || true)
-  pw=${pw#* }
-  if is_uint "$pw" && (( pw > 74 )); then pw=$((pw - 34)); else pw=60%; fi
+  status=$(menu_status)
+  status=${status/  $SEP  /$'\n'} # on two lines: the menu column stays narrow
+  # the menu column is as wide as its longest line, frame included; the output gets the rest, also after a resize
+  l=$(text_width "Repo Manager $VERSION" "${status%%$'\n'*}" "${status#*$'\n'}")
+  if (( l < w + 3 )); then l=$((w + 3)); fi
+  l=$((l + $(split_frame)))
+  pw=$(split_pw "$(term_cols)" "$l")
+  binds+=(--bind "resize:transform($base size $l)")
   menu_flush
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-input --cycle --with-shell='bash -c' \
-          --header="Repo Manager $VERSION"$'\n'"${status/  $SEP  /$'\n'}" --expect="${keys}q" \
+          --header="Repo Manager $VERSION"$'\n'"$(dry_colored "$status")" --ansi --expect="${keys}q" \
           --preview="$base follow $(printf '%q' "$SPLIT_DIR") {1}" --preview-window="right,$pw,follow,wrap" \
           --bind="enter:transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
   case $rc in
@@ -2044,12 +2125,12 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
   SELF=$(fullpath "$0")
+  SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX")
   while true; do
     load_config
     if (( FZF_OK )) && [[ $FZF_LAYOUT == split ]]; then
-      if [[ -z $SPLIT_DIR ]]; then SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX"); fi
       if ! menu_split; then continue; fi # fzf failed: FZF_OK is 0 now, so the printed menu follows
-    elif (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(menu_status)" "${MENU_ITEMS[@]}"; then
+    elif (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(dry_colored "$(menu_status)")" "${MENU_ITEMS[@]}"; then
       :
     else
       menu_print

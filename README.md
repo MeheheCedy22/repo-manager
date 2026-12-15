@@ -93,11 +93,11 @@ Run it with no command in a terminal. Every key acts immediately, without Enter.
 - **fzf split** (`config set fzfLayout split`): the menu stays on the left and each command's output streams in beside it, as in the demo above.
 - **printed** (no `fzf`, or `config set useFzf false`): the menu is printed after every command.
 
-From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+From the menu you can also add sources (a short form: directory with Tab completion, name, search depth; Esc goes back at any step), rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
 
 ![The interactive menu in fzf: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
 
-In the split layout (`l` in the settings switches it), each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. Esc waits for a running command to finish before it exits.
+In the split layout (`l` in the settings switches it), each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. The menu column is just wide enough for its text and the output takes the rest of the terminal, also after the window is resized. Esc waits for a running command to finish before it exits.
 
 ![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
 
