@@ -265,6 +265,13 @@ out=$(GIT_SSH_COMMAND=$S/busy-ssh run fetch -p "$S/busy" 2>/dev/null)
 check "busy: retried once"            test "$(wc -l <"$S/busy-calls")" -ge 2
 check "busy: clear message"           grep -q 'remote closed the connection' <<<"$out"
 
+# --- provider and protocol inside [..] line up too
+git init -q "$S/meta/a"; git -C "$S/meta/a" remote add origin https://github.com/u/a.git
+git init -q "$S/meta/b"; git -C "$S/meta/b" remote add origin git@bitbucket.org:u/b.git
+git init -q "$S/meta/c"
+out=$(run status -p "$S/meta" 2>/dev/null)
+check "repo lines: inner columns line up" test "$(grep '\[' <<<"$out" | awk -F'·' '{ print length($1) "," length($2) }' | sort -u | wc -l)" = 1
+
 # --- list, source list and branch lines: each column is as wide as its longest value
 git init -q "$S/rep2/x"
 run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1

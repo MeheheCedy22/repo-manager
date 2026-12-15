@@ -529,7 +529,7 @@ resolve_roots() {
   return 0
 }
 
-REPO_PATH=() REPO_SRC=() REPO_REL=() REPO_W=0
+REPO_PATH=() REPO_SRC=() REPO_REL=() REPO_W=0 PROV_W=0 PROTO_W=0 META_LABEL="" META_PROTO=""
 EXCLUDED_COUNT=0
 discover_repos() {
   REPO_PATH=() REPO_SRC=() REPO_REL=()
@@ -589,23 +589,23 @@ discover_repos() {
 }
 
 # ------------------------------------------------------------------ remote url / provider
-detect_provider() { # host -> provider label
+detect_provider() { # host -> sets W_PROVIDER (no subshell: it runs once per repo)
   local h=${1,,}
-  if [[ -n ${HOST_PROVIDERS[$h]:-} ]]; then printf '%s' "${HOST_PROVIDERS[$h]}"; return 0; fi
+  if [[ -n ${HOST_PROVIDERS[$h]:-} ]]; then W_PROVIDER=${HOST_PROVIDERS[$h]}; return 0; fi
   case $h in
-    "") printf 'none' ;;
-    local) printf 'local' ;;
-    github.com|*.github.com) printf 'github' ;;
-    gitlab.com|*.gitlab.com) printf 'gitlab' ;;
-    bitbucket.org|*.bitbucket.org) printf 'bitbucket' ;;
-    codeberg.org) printf 'codeberg' ;;
-    dev.azure.com|ssh.dev.azure.com|*.visualstudio.com) printf 'azure' ;;
-    git.sr.ht|sr.ht) printf 'sourcehut' ;;
-    *github*) printf 'github' ;;       # ssh aliases such as github-personal
-    *gitlab*) printf 'gitlab' ;;
-    *bitbucket*) printf 'bitbucket' ;;
-    *gitea*|*forgejo*) printf 'gitea' ;;
-    *) printf 'other' ;;
+    "") W_PROVIDER=none ;;
+    local) W_PROVIDER=local ;;
+    github.com|*.github.com) W_PROVIDER=github ;;
+    gitlab.com|*.gitlab.com) W_PROVIDER=gitlab ;;
+    bitbucket.org|*.bitbucket.org) W_PROVIDER=bitbucket ;;
+    codeberg.org) W_PROVIDER=codeberg ;;
+    dev.azure.com|ssh.dev.azure.com|*.visualstudio.com) W_PROVIDER=azure ;;
+    git.sr.ht|sr.ht) W_PROVIDER=sourcehut ;;
+    *github*) W_PROVIDER=github ;;       # ssh aliases such as github-personal
+    *gitlab*) W_PROVIDER=gitlab ;;
+    *bitbucket*) W_PROVIDER=bitbucket ;;
+    *gitea*|*forgejo*) W_PROVIDER=gitea ;;
+    *) W_PROVIDER=other ;;
   esac
 }
 
@@ -627,7 +627,7 @@ parse_remote_url() { # url -> sets W_HOST W_PROTO W_PROVIDER
     W_PROTO=unknown
   fi
   W_HOST=${W_HOST,,}
-  W_PROVIDER=$(detect_provider "$W_HOST")
+  detect_provider "$W_HOST"
 }
 
 # ------------------------------------------------------------------ git network wrapper (worker context)
@@ -983,6 +983,17 @@ w_log() {
   fi
 }
 
+remote_meta() { # file with "git remote -v" -> META_LABEL, META_PROTO of the remote w_init picks; only sizes columns
+  local name url first="" furl="" W_HOST W_PROTO W_PROVIDER # local: parse_remote_url leaves the parent's W_* alone
+  while read -r name url _; do
+    if [[ -z $first || $name == origin ]]; then first=$name furl=$url; fi
+    if [[ $name == origin ]]; then break; fi
+  done <"$1"
+  parse_remote_url "$furl"
+  META_LABEL=$W_PROVIDER META_PROTO=$W_PROTO
+  if [[ $W_PROVIDER == other ]]; then META_LABEL=$W_HOST; fi
+}
+
 w_finalize() { # writes <idx>.json, <idx>.status, <idx>.out
   local idx=$1 status=ok sym col meta label
   if grep -q '^error' "$W_EV"; then status=error
@@ -996,7 +1007,7 @@ w_finalize() { # writes <idx>.json, <idx>.status, <idx>.out
   label=$W_PROVIDER
   if [[ $label == other ]]; then label=$W_HOST; fi
   meta=""
-  if [[ $W_VALID == true ]]; then meta="[$label $SEP $W_PROTO $SEP $W_CUR]"; fi
+  if [[ $W_VALID == true ]]; then printf -v meta '[%-*s %s %-*s %s %s]' "$PROV_W" "$label" "$SEP" "$PROTO_W" "$W_PROTO" "$SEP" "$W_CUR"; fi
   {
     if [[ -n $meta ]]; then
       printf '%s%s%s %s%-*s%s %s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$REPO_W" "$W_SOURCE/$W_REL" "$C_RST" "$C_DIM" "$meta" "$C_RST"
@@ -1150,6 +1161,20 @@ cmd_repos() {
   NEXT=0
   log INFO "run: cmd=$CMD repos=$TOTAL jobs=$JOBS dry_run=$DRY_RUN"
   if (( ! JSON )) && (( DRY_RUN )); then printf '%s(dry run: no network access, nothing will be changed)%s\n' "$C_CYN" "$C_RST"; fi
+
+  PROV_W=0 PROTO_W=0 # provider and protocol columns inside [..], read by the workers
+  if (( ! JSON )); then
+    for ((i = 0; i < TOTAL; i++)); do # git remote -v in batches of $JOBS, then sized without more processes
+      git -C "${REPO_PATH[$i]}" remote -v >"$TMP/$i.rv" 2>/dev/null &
+      if (( (i + 1) % JOBS == 0 )); then wait; fi
+    done
+    wait
+    for ((i = 0; i < TOTAL; i++)); do
+      remote_meta "$TMP/$i.rv"
+      if (( ${#META_LABEL} > PROV_W )); then PROV_W=${#META_LABEL}; fi
+      if (( ${#META_PROTO} > PROTO_W )); then PROTO_W=${#META_PROTO}; fi
+    done
+  fi
 
   for ((i = 0; i < TOTAL; i++)); do
     (
