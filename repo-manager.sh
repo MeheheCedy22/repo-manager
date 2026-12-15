@@ -196,8 +196,9 @@ CONFIGURATION COMMANDS
                                with ~ and is saved as a full path; -d sets
                                its own search depth
     remove NAME                remove a source (repositories are untouched)
-    enable NAME                use a disabled source again
-    disable NAME               skip a source without removing it
+    enable NAME...             use disabled sources again
+    disable NAME...            skip sources without removing them; -s NAME
+                               still picks one for a single run
     list                       show all sources (default)
 
   exclude                      repositories to skip
@@ -632,7 +633,12 @@ parse_remote_url() { # url -> sets W_HOST W_PROTO W_PROVIDER
 NET_OUT="" NET_RC=0
 git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
   local -a pre=() sshenv=()
-  local base
+  local base mark=$TMP/unreachable/${W_HOST//\//_}
+  # a host that could not be reached earlier in this run is not tried again, so a down host costs one timeout
+  if [[ -n $W_HOST && -e $mark ]]; then
+    NET_OUT="skipped: $W_HOST was unreachable earlier in this run" NET_RC=1
+    return 0
+  fi
   if [[ -n $TIMEOUT_BIN ]]; then pre=("$TIMEOUT_BIN" -k 5 "$NET_TIMEOUT"); fi
   if [[ -z ${GIT_SSH_COMMAND:-} && -z ${GIT_SSH:-} && -n $SSH_OPTS ]]; then
     base=$(git -C "$W_PATH" config --get core.sshCommand 2>/dev/null || true)
@@ -641,12 +647,24 @@ git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
   fi
   NET_OUT=$("${pre[@]}" "${sshenv[@]}" git -C "$W_PATH" "$@" 2>&1)
   NET_RC=$?
+  # with one remote the failure is that host's; with more, only if git names it (an ssh alias hides the real name)
+  if (( NET_RC )) && [[ -n $W_HOST ]] && is_unreachable "$NET_OUT" &&
+     { (( ${#W_REMOTES[@]} == 1 )) || [[ ${NET_OUT,,} == *"$W_HOST"* ]]; }; then
+    mkdir -p "$TMP/unreachable" && : >"$mark"
+  fi
+}
+
+is_unreachable() { # output: the host could not be resolved or connected to (retrying will not help soon)
+  [[ $1 == *"Could not resolve"* || $1 == *"Temporary failure in name resolution"* ||
+     $1 == *"Connection timed out"* || $1 == *"Connection refused"* || $1 == *"Network is unreachable"* ||
+     $1 == *"No route to host"* || $1 == *"Operation timed out"* || $1 == *"was unreachable earlier"* ]]
 }
 
 is_transient() { # rc output
   local o=$2
   if (( $1 == 124 || $1 == 137 )); then return 0; fi
-  [[ $o == *"Could not resolve"* || $o == *"timed out"* || $o == *"Connection reset"* ||
+  if is_unreachable "$o"; then return 1; fi
+  [[ $o == *"timed out"* || $o == *"Connection reset"* ||
      $o == *"early EOF"* || $o == *"RPC failed"* || $o == *"Temporary failure"* ||
      $o == *"hung up unexpectedly"* ]]
 }
@@ -655,6 +673,8 @@ classify_git_error() { # rc output -> short human reason
   local rc=$1 o=$2 line
   if (( rc == 124 || rc == 137 )); then printf 'timed out after %ss' "$NET_TIMEOUT"; return 0; fi
   case $o in
+    *"was unreachable earlier"*)
+      printf '%s' "${o#skipped: }" ;;
     *"Permission denied (publickey"*|*"Permission denied, please try again"*)
       printf 'SSH authentication failed (is the key loaded in ssh-agent?)' ;;
     *"Host key verification failed"*)
@@ -1292,11 +1312,15 @@ cmd_source() {
       json_edit "$CONFIG_FILE" --arg n "$name" '.sources |= map(select(.name != $n))'
       note "Removed source '$name' (repositories on disk and state entries are untouched)" ;;
     enable|disable)
-      name=${SUBARGS[1]:-}; [[ -n $name ]] || usage_err "usage: $PROG source $sub NAME"
-      jq -e --arg n "$name" '.sources | any(.name == $n)' "$CONFIG_FILE" >/dev/null || die "no such source: $name"
-      json_edit "$CONFIG_FILE" --arg n "$name" --argjson e "$([[ $sub == enable ]] && echo true || echo false)" \
-        '.sources |= map(if .name == $n then .enabled = $e else . end)'
-      note "Source '$name' ${sub}d" ;;
+      (( ${#SUBARGS[@]} >= 2 )) || usage_err "usage: $PROG source $sub NAME..."
+      for name in "${SUBARGS[@]:1}"; do # check every name before changing any
+        jq -e --arg n "$name" '.sources | any(.name == $n)' "$CONFIG_FILE" >/dev/null || die "no such source: $name"
+      done
+      for name in "${SUBARGS[@]:1}"; do
+        json_edit "$CONFIG_FILE" --arg n "$name" --argjson e "$([[ $sub == enable ]] && echo true || echo false)" \
+          '.sources |= map(if .name == $n then .enabled = $e else . end)'
+        note "Source '$name' ${sub}d"
+      done ;;
     list|ls)
       if (( JSON )); then jq '.sources' "$CONFIG_FILE"; return 0; fi
       local n p d e ex full line wn=4 we=7 wd=5 # header widths: NAME ENABLED DEPTH
@@ -1384,6 +1408,7 @@ MENU_ITEMS=(
   "9|Show sources|names, paths and depth"
   "r|Rescan sources|find new and removed repositories, no network"
   "s|Select sources|choose which ones to run on"
+  "e|Enable sources|choose which ones are on at startup (saved)"
   "a|Add source|add a directory to scan"
   "-|Options|"
   "d|Dry run|turn on or off"
@@ -1453,7 +1478,7 @@ menu_hints() { # short enough that the output of the last command stays on scree
   echo
   menu_status_line
   menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list
-  menu_hint_row 9 sources r rescan s select a add d "dry run" Enter menu 0 exit
+  menu_hint_row 9 sources r rescan s select e enable a add d "dry run" Enter menu 0 exit
 }
 
 menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
@@ -1492,7 +1517,7 @@ menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fz
   MENU_KEY=${k:-${item%% *}}
 }
 
-# The pickers read names, paths, on, marked and nw (name width), and fill chosen, from menu_select_sources.
+# The pickers read title, all_hint, names, paths, on, marked and nw (name width) from their caller, and fill chosen.
 menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
   local i input="" bind="" out rc=0 line
   for i in "${!names[@]}"; do
@@ -1501,7 +1526,7 @@ menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
   done
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --multi --no-preview --cycle \
           --delimiter=$'\t' --with-nth=2.. --bind="load:${bind}pos(1)" --bind=ctrl-a:toggle-all \
-          --header="Select sources  $SEP  Tab toggles  $SEP  Ctrl-A all  $SEP  Enter confirms  $SEP  Esc cancels" <<<"${input%$'\n'}") || rc=$?
+          --header="$title  $SEP  Tab toggles  $SEP  Ctrl-A all  $SEP  Enter confirms  $SEP  Esc cancels" <<<"${input%$'\n'}") || rc=$?
   case $rc in
     0) ;;
     1|130) return 1 ;;
@@ -1512,13 +1537,13 @@ menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
 
 menu_pick_text() { # 0 = picked, 1 = cancelled
   local i n reply mark
-  menu_head "Select sources"
+  menu_head "$title"
   for i in "${!names[@]}"; do
     mark=' '
     if [[ -n ${marked[$i]:-} ]]; then mark=x; fi
     printf '   %s%2s%s  [%s]  %-*s %s%s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
   done
-  printf '\n  %sNumbers separated by spaces, a = all enabled, empty = keep.%s\n' "$C_DIM" "$C_RST"
+  printf '\n  %sNumbers separated by spaces, a = $all_hint, empty = keep.%s\n' "$C_DIM" "$C_RST"
   read -r -p "  $C_CYN$SYM_PROMPT$C_RST " reply || return 1
   if [[ -z $reply ]]; then return 1; fi
   if [[ ${reply,,} == a ]]; then
@@ -1534,7 +1559,8 @@ menu_pick_text() { # 0 = picked, 1 = cancelled
 }
 
 menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means all enabled sources
-  local line name path depth enabled s i rc=0 same=1 nw=0
+  # shellcheck disable=SC2034 # title and all_hint are read by the pickers
+  local line name path depth enabled s i rc=0 same=1 nw=0 title="Select sources" all_hint="all enabled"
   local -a names=() paths=() on=() picked=()
   local -A current=() marked=() chosen=()
   if (( ${#PATHS[@]} )); then note "--path is in use, so sources do not apply."; return 0; fi
@@ -1555,6 +1581,31 @@ menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means
   done
   # exactly the enabled sources means no filter, so a source added later is included too
   if (( same )); then FILTER_SOURCES=(); else FILTER_SOURCES=("${picked[@]}"); fi
+}
+
+menu_enable_sources() { # saves which sources are enabled: used by plain commands and preselected at the next start
+  # shellcheck disable=SC2034 # title and all_hint are read by the pickers
+  local line name path depth enabled i rc=0 nw=0 title="Enable sources (saved)" all_hint="all" list=""
+  local -a names=() paths=() on=() picked=()
+  local -A marked=() chosen=()
+  if (( ${#SRC_LINES[@]} == 0 )); then note "No sources yet: press a to add one."; return 0; fi
+  for line in "${SRC_LINES[@]}"; do
+    IFS=$'\t' read -r name path depth enabled <<<"$line"
+    if [[ $enabled == true ]]; then marked[${#names[@]}]=1; fi
+    names+=("$name") paths+=("$path") on+=(true) # all "on": the mark shows the state and a = all
+    if (( ${#name} > nw )); then nw=${#name}; fi
+  done
+  if (( FZF_OK )); then menu_pick_fzf || rc=$?; else rc=2; fi
+  if (( rc == 2 )); then rc=0; menu_pick_text || rc=$?; fi
+  if (( rc )); then return 0; fi
+  for i in "${!names[@]}"; do
+    if [[ -n ${chosen[$i]:-} ]]; then picked+=("${names[$i]}"); fi
+  done
+  printf -v list '%s\n' "${picked[@]}"
+  ( json_edit "$CONFIG_FILE" --arg on "$list" \
+      '($on | split("\n")) as $on | .sources |= map(.name as $n | .enabled = any($on[]; . == $n))' ) || return 0
+  printf -v list '%s, ' "${picked[@]}"
+  note "Enabled: ${list%, }"
 }
 
 menu_rescan() { # finds repositories added to or removed from the sources and records them in state.json
@@ -1628,6 +1679,7 @@ interactive_menu() {
       9) menu_head "Show sources"; SUBARGS=(list); cmd_source ;;
       r) menu_rescan ;;
       s) menu_select_sources ;;
+      e) menu_enable_sources ;;
       a) menu_add_source ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
       none) ;;

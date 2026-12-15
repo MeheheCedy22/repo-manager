@@ -19,13 +19,13 @@ bash >= 4.4, git >= 2.23 (`%(worktreepath)`), jq >= 1.6, optional `timeout`/`gti
 ```
 repo-manager.sh [options] <command>
   fetch | pull | push | sync | status | log | list | report
-  source add NAME PATH [-d N] | remove | list | enable | disable
+  source add NAME PATH [-d N] | remove | list | enable NAME... | disable NAME...
   exclude add|remove|list PATTERN
   config show | path | set KEY VALUE
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive single-column menu, which can also add sources and select which sources to run on (for that session only; nothing is saved, and `-s` preselects). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable, otherwise printed).
+With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) and choose which sources are enabled (`e`: saved to `config.json`). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable, otherwise printed).
 
 Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
@@ -70,6 +70,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Script runs with `set -Eeuo pipefail` and `inherit_errexit`. Use `if` instead of a trailing `[[ ]] && cmd`, use `x=$((x+1))` instead of a bare `((x++))`, and split `local x; x=$(...)`.
 - Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`/`usage_err` exit directly.
 - Workers run with `set +e` and `trap - ERR`; they must never abort the other repos. A missing result file is turned into an error entry by `synth_crash`.
+- A host that fails with a resolve or connect error (`is_unreachable`) is not retried, and `git_net` marks it in `$TMP/unreachable/` so later repos on that host in the same run are skipped. Only single-remote repos mark without git naming the host (ssh aliases hide the real name).
 - `export LC_ALL=C` is set after UI setup so git messages can be pattern-matched in `classify_git_error`. Add new patterns there rather than parsing raw git output elsewhere.
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.

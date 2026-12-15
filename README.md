@@ -10,7 +10,7 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - Repos with uncommitted changes to tracked files, or with a merge, rebase, cherry-pick, revert or bisect in progress, are skipped and reported. Untracked files do not block a pull.
 - Branches that are not checked out are fast-forwarded without touching any working tree.
 - Push only sends a branch to its existing upstream. It never forces, pushes tags or creates remote branches.
-- Network calls never prompt (ssh `BatchMode`, `GIT_TERMINAL_PROMPT=0`) and are wrapped in a timeout.
+- Network calls never prompt (ssh `BatchMode`, `GIT_TERMINAL_PROMPT=0`) and are wrapped in a timeout. A host that cannot be reached is tried once per run; the other repos on it are skipped with an error instead of each waiting for their own timeout.
 - `-n` / `--dry-run` makes no network calls and changes nothing.
 - A lock stops two runs from overlapping.
 
@@ -50,7 +50,7 @@ repo-manager                                    # interactive menu
 | `log` | last commit per repository |
 | `list` | discovered repositories |
 | `report` | last known state from `state.json`, no git calls |
-| `source add NAME PATH [-d N]` / `remove` / `list` / `enable` / `disable` | directories to scan |
+| `source add NAME PATH [-d N]` / `remove` / `list` / `enable NAME...` / `disable NAME...` | directories to scan; disabled ones are skipped unless picked with `-s` |
 | `exclude add` / `remove` / `list PATTERN` | skip repos by path, folder name or glob |
 | `config show` / `path` / `set KEY VALUE` | settings |
 
@@ -60,7 +60,7 @@ Exit codes: `0` ok, `1` fatal, `2` finished with per-repo errors, `3` another ru
 
 ## Interactive menu
 
-Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed). From the menu you can also add sources, rescan them for new or removed repos, and pick which sources to run on for the current session.
+Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), and choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands).
 
 ## Files
 

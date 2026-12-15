@@ -135,6 +135,7 @@ check "args: --opt=value form works"  test $? = 0
 export REPO_MANAGER_HOME=$S/relapp
 W=$S/rel/work
 mkdir -p "$W/code/sub" "$S/rel/other/code" "$S/rel/other/dashdir"
+enabled_list() { jq -r '[.sources[] | select(.enabled != false) | .name] | join(" ")' "$REPO_MANAGER_HOME/config.json"; }
 src() { jq -r --arg n "$1" '.sources[] | select(.name == $n) | .path' "$REPO_MANAGER_HOME/config.json"; }
 excluded() { jq -e --arg p "$1" '.exclusions | index($p) != null' "$REPO_MANAGER_HOME/config.json" >/dev/null; }
 cd "$W" || exit 1
@@ -215,6 +216,31 @@ check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
 check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
 check "report: under its header"      test "$cols" = "$header"
 
+# --- source enable/disable take several names, and change nothing if one is unknown
+export REPO_MANAGER_HOME=$S/multiapp
+for n in a b c; do mkdir -p "$S/multi/$n"; run source add "$n" "$S/multi/$n" >/dev/null 2>&1; done
+run source disable a b >/dev/null 2>&1
+check "disable: several names"        test "$(enabled_list)" = "c"
+run source enable a nosuch >/dev/null 2>&1
+check "enable: unknown name fails"    test $? != 0
+check "enable: and changes nothing"   test "$(enabled_list)" = "c"
+run source enable a b >/dev/null 2>&1
+check "enable: several names"         test "$(enabled_list)" = "a b c"
+
+# --- an unreachable host is tried once per run, not once (plus a retry) per repository
+export REPO_MANAGER_HOME=$S/downapp
+printf '#!/bin/sh\necho x >>"%s"\necho "ssh: connect to host down.example port 22: Connection timed out" >&2\nexit 255\n' "$S/down-calls" >"$S/down-ssh"
+chmod +x "$S/down-ssh"
+for n in 1 2 3; do
+  git init -q "$S/down/r$n"
+  git -C "$S/down/r$n" remote add origin "ssh://git@down.example/r$n.git"
+done
+out=$(GIT_SSH_COMMAND=$S/down-ssh run fetch -p "$S/down" -j 1 2>/dev/null)
+check "unreachable: exit 2"           test $? = 2
+check "unreachable: one attempt"      test "$(sort -u "$S/down-calls" | wc -l)" = 1 -a "$(wc -l <"$S/down-calls")" -le 2
+check "unreachable: first says why"   test "$(grep -c '^    fetch failed: cannot connect to remote' <<<"$out")" = 1
+check "unreachable: others skipped"   test "$(grep -c '^    fetch failed: down.example was unreachable earlier' <<<"$out")" = 2
+
 # --- list, source list and branch lines: each column is as wide as its longest value
 git init -q "$S/rep2/x"
 run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1
@@ -287,7 +313,7 @@ if command -v python3 >/dev/null; then
   cd "$W" || exit 1
   out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
-  check "menu: one column"              test "$(items "$out")" = 14
+  check "menu: one column"              test "$(items "$out")" = 15
   check "menu: hints at adding a source" has 'No sources yet' "$out"
   out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
@@ -326,7 +352,7 @@ if command -v python3 >/dev/null; then
   check "keys: screen is never cleared" hasnt $'\e[2J' "$out"
   check "keys: no Press Enter"          hasnt 'Press Enter' "$out"
   out=$(plain_menu '\n' ^ 0)
-  check "keys: Enter shows the full menu" test "$(items "$out")" = 28
+  check "keys: Enter shows the full menu" test "$(items "$out")" = 30
   out=$(plain_menu d ^ 0)
   check "keys: d shows dry run on"      has 'Dry run: on' "$out"
   out=$(plain_menu x ^ 0)
@@ -390,6 +416,23 @@ if command -v python3 >/dev/null; then
   out=$(plain_menu s '2\n' ^ a "$S/pick/d\n" '\n' '\n' ^ 0)
   check "select: a new source joins it" status_is 'Sources: b, d' "$out"
 
+  # --- e saves which sources are enabled
+  export REPO_MANAGER_HOME=$S/enableapp
+  for n in a b c; do
+    git init -q "$S/en/$n/r$n"
+    run source add "$n" "$S/en/$n" >/dev/null 2>&1
+  done
+  run source disable c >/dev/null 2>&1
+  out=$(plain_menu e '2 3\n' ^ 0)
+  check "enable: saved to config"       test "$(enabled_list)" = "b c"
+  check "enable: used right away"       status_is 'all enabled (2)' "$out"
+  out=$(plain_menu e '\n' ^ 0)
+  check "enable: next start marks them" has '[x]  b' "$out"
+  check "enable: and not the others"    has '[ ]  a' "$out"
+  check "enable: empty keeps it"        test "$(enabled_list)" = "b c"
+  out=$(plain_menu e 'a\n' ^ 0)
+  check "enable: a enables all"         test "$(enabled_list)" = "a b c"
+
   # --- r finds repositories added to or removed from a source after state was written
   export REPO_MANAGER_HOME=$S/scanapp
   git init -q "$S/scan/old"
@@ -424,7 +467,7 @@ if command -v python3 >/dev/null; then
   chmod +x "$S/fakebin/fzf"
   out=$(PATH=$S/fakebin:$PATH menu ^ 0)
   check "fzf fails: exit 0"             test $? = 0
-  check "fzf fails: built-in menu"      test "$(items "$out")" = 14
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 15
 
   # --- real fzf, with options like the ones people set globally
   MY_FZF='--style full --height 75% --layout reverse --multi --border'
