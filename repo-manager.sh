@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.3.0"
+readonly VERSION="2.3.1"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1983,7 +1983,7 @@ split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." prints fzf ac
 }
 
 menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
-  local item k l h w input="" keys="" out rc=0 run base status pw
+  local item k l h w input="" keys="" out rc=0 run base status pw qargs=""
   local -a args=() binds=()
   # the session's choices, for the commands started beside the menu
   for k in "${FILTER_SOURCES[@]}"; do args+=(-s "$k"); done
@@ -1996,6 +1996,7 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   if (( VERBOSE )); then args+=(-v); fi
   if (( QUIET )); then args+=(-q); fi
   if (( PULL_FETCH )); then args+=(--fetch); fi
+  if (( ${#args[@]} )); then qargs=$(printf '%q ' "${args[@]}"); fi # printf on no arguments would still print ''
   base=$(printf '%q ' bash "$SELF" -- __split)
   w=$(menu_label_width "${MENU_ITEMS[@]}")
   for item in "${MENU_ITEMS[@]}"; do
@@ -2003,12 +2004,12 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
     if [[ $k == - ]]; then continue; fi
     printf -v input '%s%s  %-*s\n' "$input" "$k" "$w" "$l"
     if [[ $k == [1-9] ]]; then
-      binds+=(--bind "$k:transform($base key $(printf '%q ' "$SPLIT_DIR" "$k" "${args[@]}"))")
+      binds+=(--bind "$k:transform($base key $(printf '%q ' "$SPLIT_DIR" "$k") $qargs)")
     else
       keys+=$k,
     fi
   done
-  run="$base key $(printf '%q' "$SPLIT_DIR") {1} $(printf '%q ' "${args[@]}")"
+  run="$base key $(printf '%q' "$SPLIT_DIR") {1} $qargs"
   status=$(menu_status) # on two lines: the menu column is narrow
   # the menu column keeps about 34 columns (with the pane border), the output gets the rest
   pw=$(stty size </dev/tty 2>/dev/null || true)

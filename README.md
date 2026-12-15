@@ -4,7 +4,16 @@ Fetch, pull, push and inspect many local git repositories at once, from one Bash
 
 It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, Azure DevOps, self-hosted), because it only runs plain `git`, normally over SSH. It never clones, calls host APIs or stores credentials.
 
-![repo-manager sync: fast-forwards branches that are behind, pushes those that are ahead, and skips diverged and dirty repos](docs/sync.svg)
+![repo-manager in the split fzf layout: the cursor moves to Sync, its output streams in beside the menu, then Status runs](docs/demo.svg)
+
+## Highlights
+
+- **Safe by design.** Fast-forward only, never forces, never touches a dirty working tree or one in the middle of a merge, rebase or bisect. See [Safety](#safety).
+- **Every branch, not just the checked-out one.** Branches that are behind are fast-forwarded without touching your working tree; branches that are ahead are pushed to their upstream.
+- **Fast.** 16 repositories at a time, at most 8 connections per host so servers do not drop them, and a host that is down costs one timeout per run, not one per repository.
+- **An interactive menu.** One key per command, in `fzf` or printed. The split layout keeps the menu on the left and streams each command's output beside it. Every setting, source and exclusion can be changed from the menu.
+- **Scriptable.** `--json` output, meaningful exit codes, `--dry-run`, and tab completion for commands, options and your source names.
+- **One Bash file.** Needs only bash, git and jq; `fzf` is optional. It keeps itself up to date from its own git clone.
 
 ## Safety
 
@@ -26,7 +35,7 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 ## Install
 
 ```sh
-git clone <this repo> && cd repo-manager
+git clone https://github.com/MeheheCedy22/repo-manager.git && cd repo-manager
 ln -s "$PWD/repo-manager.sh" ~/.local/bin/repo-manager   # or anywhere on your PATH
 ```
 
@@ -39,6 +48,10 @@ repo-manager sync -n                            # see what sync would do
 repo-manager sync -j 8                          # fetch + pull + push, 8 repos in parallel
 repo-manager                                    # interactive menu
 ```
+
+A sync fast-forwards what is behind, pushes what is ahead, and explains everything it skips:
+
+![repo-manager sync: fast-forwards branches that are behind, pushes those that are ahead, and skips diverged and dirty repos](docs/sync.svg)
 
 ## Commands
 
@@ -74,11 +87,17 @@ It covers both `repo-manager` and `repo-manager.sh`, and it always matches the i
 
 ## Interactive menu
 
-Run it with no command in a terminal. Every key acts immediately, without Enter. The menu opens in `fzf` if it is installed (Esc exits) and comes back after every command; without `fzf`, or with `config set useFzf false`, the same menu is printed instead (both shown below). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+Run it with no command in a terminal. Every key acts immediately, without Enter. The menu comes in three looks, all with the same keys:
+
+- **fzf list** (default when `fzf` >= 0.60 is installed): the menu opens in `fzf`, comes back after every command, and Esc exits.
+- **fzf split** (`config set fzfLayout split`): the menu stays on the left and each command's output streams in beside it, as in the demo above.
+- **printed** (no `fzf`, or `config set useFzf false`): the menu is printed after every command.
+
+From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
 
 ![The interactive menu in fzf: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
 
-With `config set fzfLayout split` (or `l` in the settings), the menu stays on the left and each command's output appears beside it as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. Esc waits for a running command to finish before it exits.
+In the split layout (`l` in the settings switches it), each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. Esc waits for a running command to finish before it exits.
 
 ![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
 

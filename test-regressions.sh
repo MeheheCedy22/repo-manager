@@ -722,6 +722,9 @@ EOF
     out=$(fzf_menu 8 '@finished, exit code' 0)
     check "fzf split: output beside the menu" has '(finished, exit code 0)' "$out"
     check "fzf split: no printed menu"   test "$(items "$out")" = 0
+    out=$(fzf_menu '\x1b[B' '\x1b[B' '\r' '@finished, exit code' 0)
+    check "fzf split: Enter runs the item" has 'Push  (repo-manager.sh push)' "$out"
+    check "fzf split: Enter, no usage"   hasnt 'USAGE' "$out"
     out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
     check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
   else

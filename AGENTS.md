@@ -4,11 +4,11 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.1.0). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
+- `repo-manager.sh` - the whole tool (single file, v2.3.1). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
-- `docs/*.svg` - README screenshots: real terminal screens captured in `tmux` (default fzf look, no `FZF_DEFAULT_OPTS` or `PROMPT_COMMAND`) from a demo sandbox with made-up repos, never from real ones. Regenerate them when the output they show changes.
+- `docs/*.svg` - README screenshots, and `docs/demo.svg`, an animated recording (frames shown with CSS keyframes): real terminal screens captured in `tmux` (default fzf look, no `FZF_DEFAULT_OPTS` or `PROMPT_COMMAND`) from a demo sandbox with made-up repos, never from real ones. Regenerate them when the output they show changes.
 - Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
 
 ## Requirements
