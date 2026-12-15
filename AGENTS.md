@@ -8,6 +8,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
+- `docs/*.svg` - README screenshots, rendered from a demo sandbox with made-up repos (never from real ones). Regenerate them when the output they show changes.
 - Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
 
 ## Requirements
@@ -26,7 +27,7 @@ repo-manager.sh [options] <command>
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) and choose which sources are enabled (`e`: saved to `config.json`). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable, otherwise printed).
+With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) choose which sources are enabled (`e`: saved to `config.json`) and edit every setting, source and exclusion (`c`: `menu_settings`, which saves through `cmd_config`/`cmd_source`/`cmd_exclude` in a subshell, so validation is shared and a rejected value keeps the menu open). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable and `settings.useFzf` is not false, otherwise printed; `false` also keeps fzf out of the `s`/`e` pickers).
 
 Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
@@ -57,7 +58,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 
 ```json
 { "version": 2,
-  "settings": { "maxDepth": 4, "jobs": 16, "networkTimeoutSeconds": 120, "includeNestedRepos": false, "selfUpdate": true,
+  "settings": { "maxDepth": 4, "jobs": 16, "networkTimeoutSeconds": 120, "includeNestedRepos": false, "selfUpdate": true, "useFzf": true,
                 "sshOptions": "-o BatchMode=yes -o ConnectTimeout=15 ...", "pruneDirs": ["node_modules"],
                 "hostProviders": { "git.example.com": "gitlab" } },
   "sources": [ { "name": "work", "path": "/abs/path", "maxDepth": 2, "enabled": true } ],

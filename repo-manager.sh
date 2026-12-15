@@ -107,6 +107,7 @@ JOBS=$DEF_JOBS
 NET_TIMEOUT=$DEF_TIMEOUT
 INCLUDE_NESTED=0
 SELF_UPDATE=1
+USE_FZF=1
 SSH_OPTS=$DEF_SSH_OPTS
 PRUNE_DIRS=()
 EXCLUSIONS=()
@@ -225,6 +226,10 @@ CONFIGURATION COMMANDS
       includeNestedRepos BOOL    true or false
       sshOptions TEXT            options added to every ssh call
       selfUpdate BOOL            check for updates when the menu starts
+      useFzf BOOL                use fzf for the menu if installed (default
+                                 true; false prints the menu instead)
+      pruneDirs "DIR ..."        folder names never searched for repositories
+      hostProviders "HOST=NAME ..."  provider shown for your own git hosts
 
 OPTIONS
   -s, --source NAME    only this configured source (repeatable)
@@ -442,7 +447,8 @@ load_config() {
   mapfile -t v < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" '
     (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
                           (.includeNestedRepos // false), (.sshOptions // $s),
-                          (if .selfUpdate == false then "false" else "true" end) ] | .[] | tostring' "$CONFIG_FILE")
+                          (if .selfUpdate == false then "false" else "true" end),
+                          (if .useFzf == false then "false" else "true" end) ] | .[] | tostring' "$CONFIG_FILE")
   DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
   in_range "$DEPTH" 0 20 || die "config: settings.maxDepth must be an integer 0-20"
   in_range "$JOBS" 1 64 || die "config: settings.jobs must be an integer 1-64"
@@ -451,6 +457,8 @@ load_config() {
   if [[ ${v[3]} == true ]]; then INCLUDE_NESTED=1; fi
   SELF_UPDATE=1
   if [[ ${v[5]} == false ]]; then SELF_UPDATE=0; fi
+  USE_FZF=1
+  if [[ ${v[6]} == false ]]; then USE_FZF=0; fi
 
   if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
 
@@ -1470,7 +1478,8 @@ cmd_exclude() {
 }
 
 cmd_config() {
-  local sub=${SUBARGS[0]:-show} key=${SUBARGS[1]:-} val=${SUBARGS[2]:-}
+  local sub=${SUBARGS[0]:-show} key=${SUBARGS[1]:-} val=${SUBARGS[2]:-} kv
+  local -a kvs=()
   config_ensure
   case $sub in
     show) jq . "$CONFIG_FILE" ;;
@@ -1492,6 +1501,17 @@ cmd_config() {
         selfUpdate)
                    [[ $val == true || $val == false ]] || usage_err "selfUpdate must be true or false"
                    json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.selfUpdate = $v' ;;
+        useFzf)
+                   [[ $val == true || $val == false ]] || usage_err "useFzf must be true or false"
+                   json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.useFzf = $v' ;;
+        pruneDirs) json_edit "$CONFIG_FILE" --arg v "$val" '.settings.pruneDirs = [$v | splits("[ ,]+") | select(length > 0)]' ;;
+        hostProviders)
+                   read -ra kvs <<<"${val//,/ }"
+                   for kv in "${kvs[@]}"; do
+                     [[ $kv =~ ^[^=]+=[^=]+$ ]] || usage_err "hostProviders expects HOST=PROVIDER pairs, got: $kv"
+                   done
+                   json_edit "$CONFIG_FILE" --arg v "$val" \
+                     '.settings.hostProviders = ([$v | splits("[ ,]+") | select(length > 0) | split("=") | {key: (.[0] | ascii_downcase), value: .[1]}] | from_entries)' ;;
         *) usage_err "unknown setting: $key" ;;
       esac
       note "Set $key = $val" ;;
@@ -1518,6 +1538,7 @@ MENU_ITEMS=(
   "e|Enable sources|choose which ones are on at startup (saved)"
   "a|Add source|add a directory to scan"
   "-|Options|"
+  "c|Settings|change settings, sources and exclusions (saved)"
   "d|Dry run|turn on or off"
   "u|Self-update|update repo-manager from its git clone, then exit"
   "0|Exit|"
@@ -1560,7 +1581,7 @@ menu_status_line() {
   printf '  %s%s%s\n' "$col" "$(menu_status)" "$C_RST"
 }
 
-menu_print() { # the full menu, when fzf is not usable
+menu_print() { # the full menu, when fzf is not usable or turned off
   local item k l h rule
   printf -v rule '%*s' 52 ''
   printf '\n  %s%sRepo Manager%s %s%s%s\n' "$C_BLD" "$C_CYN" "$C_RST" "$C_DIM" "$VERSION" "$C_RST"
@@ -1760,12 +1781,119 @@ menu_add_source() {
   if ( source_add_impl "$name" "$abs" "$depth" ) && (( ${#FILTER_SOURCES[@]} )); then FILTER_SOURCES+=("$name"); fi
 }
 
+# key|config key|kind|prompt: the settings screen; kind is num, bool, text or list (empty clears a list)
+SETTING_ITEMS=(
+  "1|maxDepth|num|Search depth below each source, 0-20"
+  "2|jobs|num|Parallel jobs, 1-64"
+  "3|networkTimeoutSeconds|num|Timeout for network git calls in seconds, >= 5"
+  "4|includeNestedRepos|bool|"
+  "5|sshOptions|text|Options added to every ssh call"
+  "6|selfUpdate|bool|"
+  "7|useFzf|bool|"
+  "8|pruneDirs|list|Folder names never searched, separated by spaces"
+  "9|hostProviders|list|HOST=PROVIDER pairs, separated by spaces"
+)
+
+menu_save() { # what to run, as words: shows it in a dry run; a subshell, because a rejected value must not close the menu
+  if (( DRY_RUN )); then
+    printf '  %sDry run: would run %s %s%s\n' "$C_CYN" "$PROG" "$*" "$C_RST"
+    return 0
+  fi
+  case $1 in
+    config) ( SUBARGS=("${@:2}"); cmd_config ) || true ;;
+    source) ( SUBARGS=("${@:2}"); cmd_source ) || true ;;
+    exclude) ( SUBARGS=("${@:2}"); cmd_exclude ) || true ;;
+  esac
+}
+
+menu_pick_one() { # title, then items -> REPLY = the picked item; non-zero if cancelled
+  local i n title=$1
+  shift
+  if (( $# == 0 )); then note "Nothing to $title."; return 1; fi
+  for ((i = 1; i <= $#; i++)); do printf '   %s%2d%s  %s\n' "$C_CYN" "$i" "$C_RST" "${!i}"; done
+  menu_ask "  Number to ${title} (empty cancels): " || return 1
+  n=$REPLY
+  if [[ -z $n ]]; then return 1; fi
+  if ! is_uint "$n" || ! in_range "$((10#$n))" 1 "$#"; then err "no such number: $n"; return 1; fi
+  n=$((10#$n))
+  REPLY=${!n}
+}
+
+menu_set_row() { # key label [value]; w comes from the caller
+  if [[ -n ${3:-} ]]; then printf '   %s%s%s  %-*s  %s\n' "$C_CYN" "$1" "$C_RST" "$w" "$2" "$3"; else printf '   %s%s%s  %s\n' "$C_CYN" "$1" "$C_RST" "$2"; fi
+}
+
+menu_settings() { # every setting, source and exclusion in config.json; changes are saved at once
+  local item k name kind prompt w=0 val line on
+  local -a vals=() srcs=() excl=() rows=()
+  while true; do
+    load_config
+    mapfile -t vals < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" \
+        --arg s "$DEF_SSH_OPTS" --argjson p "$DEF_PRUNE" '(.settings // {}) |
+      (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t), (.includeNestedRepos == true), (.sshOptions // $s),
+      (.selfUpdate != false), (.useFzf != false), ((.pruneDirs // $p) | join(" ")),
+      ((.hostProviders // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")) | tostring' "$CONFIG_FILE")
+    mapfile -t excl < <(jq -r '(.exclusions // [])[]' "$CONFIG_FILE") # as saved, so remove finds them
+    srcs=() on=""
+    for line in "${SRC_LINES[@]}"; do
+      srcs+=("${line%%$'\t'*}")
+      on+="${line%%$'\t'*}$([[ $line == *$'\t'true ]] || printf ' (off)'), "
+    done
+    rows=("${SETTING_ITEMS[@]}" "a|Add source||" "e|Enable sources||" "x|Remove source||" "n|Add exclusion||" "m|Remove exclusion||")
+    w=0
+    for item in "${rows[@]}"; do
+      IFS='|' read -r k name _ <<<"$item"
+      if (( ${#name} > w )); then w=${#name}; fi
+    done
+    menu_head "Settings (saved to config.json)"
+    for item in "${SETTING_ITEMS[@]}"; do
+      IFS='|' read -r k name _ <<<"$item"
+      val=${vals[k - 1]}
+      menu_set_row "$k" "$name" "${val:-${C_DIM}(none)$C_RST}"
+    done
+    menu_head "Sources"
+    menu_set_row a "Add source"
+    menu_set_row e "Enable sources" "$C_DIM${on%, }$C_RST"
+    menu_set_row x "Remove source"
+    menu_head "Exclusions"
+    printf -v val '%s, ' "${excl[@]}"
+    val=${val%, }
+    menu_set_row n "Add exclusion"
+    menu_set_row m "Remove exclusion" "$C_DIM${val:-(none)}$C_RST"
+    echo
+    menu_set_row 0 "Back"
+    echo
+    menu_read_key || return 0
+    case ${MENU_KEY,,} in
+      0|q|""|$'\e'|$'\x04') return 0 ;;
+      [1-9])
+        IFS='|' read -r k name kind prompt <<<"${SETTING_ITEMS[MENU_KEY - 1]}"
+        val=${vals[k - 1]}
+        if [[ $kind == bool ]]; then
+          if [[ $val == true ]]; then val=false; else val=true; fi
+        else
+          menu_ask "  $prompt: " "$val" || continue
+          if [[ $REPLY == "$val" ]] || [[ -z $REPLY && $kind != list ]]; then continue; fi # unchanged, or emptied: keep
+          val=$REPLY
+        fi
+        menu_save config set "$name" "$val" ;;
+      a) menu_add_source ;;
+      e) menu_enable_sources ;;
+      x) if menu_pick_one "remove" "${srcs[@]}"; then menu_save source remove "$REPLY"; fi ;;
+      n) menu_ask '  Exclude (path, repo folder name or glob; empty cancels): ' || continue
+         if [[ -n $REPLY ]]; then menu_save exclude add "$REPLY"; fi ;;
+      m) if menu_pick_one "stop excluding" "${excl[@]}"; then menu_save exclude remove "$REPLY"; fi ;;
+      *) printf '  %sUnknown key.%s\n' "$C_YEL" "$C_RST" ;;
+    esac
+  done
+}
+
 interactive_menu() {
   local full=1
   load_config
   if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
-  if fzf_usable; then FZF_OK=1; fi
+  if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
   while true; do
     load_config
     if (( full && FZF_OK )) && menu_fzf; then
@@ -1791,6 +1919,7 @@ interactive_menu() {
       s) menu_select_sources ;;
       e) menu_enable_sources ;;
       a) menu_add_source ;;
+      c) menu_settings ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
       u) menu_head "Self-update"; self_update manual ;; # exits after an update, so the new version is started next
       none) ;;

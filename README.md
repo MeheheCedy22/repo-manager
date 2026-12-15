@@ -4,6 +4,8 @@ Fetch, pull, push and inspect many local git repositories at once, from one Bash
 
 It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, Azure DevOps, self-hosted), because it only runs plain `git`, normally over SSH. It never clones, calls host APIs or stores credentials.
 
+![repo-manager sync: fast-forwards branches that are behind, pushes those that are ahead, and skips diverged and dirty repos](docs/sync.svg)
+
 ## Safety
 
 - Pull is fast-forward only. Diverged branches are reported, never merged, rebased, reset or stashed.
@@ -52,7 +54,7 @@ repo-manager                                    # interactive menu
 | `report` | last known state from `state.json`, no git calls |
 | `source add NAME PATH [-d N]` / `remove` / `list` / `enable NAME...` / `disable NAME...` | directories to scan; disabled ones are skipped unless picked with `-s` |
 | `exclude add` / `remove` / `list PATTERN` | skip repos by path, folder name or glob |
-| `config show` / `path` / `set KEY VALUE` | settings |
+| `config show` / `path` / `set KEY VALUE` | settings; lists such as `pruneDirs` and `hostProviders` (`HOST=PROVIDER`) are separated by spaces |
 | `self-update` | fast-forward the git clone the script runs from (see below) |
 
 Common options: `-s SOURCE`, `-p DIR`, `-f FILTER`, `--provider NAME`, `-d DEPTH`, `-j JOBS`, `-n`, `--json`, `-v`, `-q`, `--color WHEN`. Run `repo-manager.sh --help` for the full list.
@@ -61,7 +63,9 @@ Exit codes: `0` ok, `1` fatal, `2` finished with per-repo errors, `3` another ru
 
 ## Interactive menu
 
-Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), and choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands).
+Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed; `config set useFzf false` prints it instead, as below). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+
+![The interactive menu: numbered commands, source management and options, each run by a single key](docs/menu.svg)
 
 When the menu starts it checks for a new version of repo-manager by fast-forwarding the git clone it runs from (same rules as for your repos: never with local changes or local commits, at most about 5 s when offline). If it updated, it says so and exits; run it again to use the new version. `config set selfUpdate false` turns the check off, and `-n` skips it. Command-line commands never update themselves; use `repo-manager self-update`, or press `u` in the menu (works even with the check turned off).
 
@@ -69,7 +73,7 @@ When the menu starts it checks for a new version of repo-manager by fast-forward
 
 Everything lives in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`):
 
-- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `pruneDirs`, `hostProviders`)
+- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `useFzf`, `pruneDirs`, `hostProviders`)
 - `state.json`: last known state per repo and branch
 - `logs/`: the 5 newest run logs
 - `lock/`: present while a fetch, pull, push or sync is running

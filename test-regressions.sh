@@ -386,7 +386,7 @@ if command -v python3 >/dev/null; then
   cd "$W" || exit 1
   out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
-  check "menu: one column"              test "$(items "$out")" = 16
+  check "menu: one column"              test "$(items "$out")" = 17
   check "menu: hints at adding a source" has 'No sources yet' "$out"
   out=$(plain_menu a '../other/code\n' '\n' '\n' ^ 0)
   check "menu: add source saves full path" test "$(src code)" = "$S/rel/other/code"
@@ -425,7 +425,7 @@ if command -v python3 >/dev/null; then
   check "keys: screen is never cleared" hasnt $'\e[2J' "$out"
   check "keys: no Press Enter"          hasnt 'Press Enter' "$out"
   out=$(plain_menu '\n' ^ 0)
-  check "keys: Enter shows the full menu" test "$(items "$out")" = 32
+  check "keys: Enter shows the full menu" test "$(items "$out")" = 34
   out=$(plain_menu d ^ 0)
   check "keys: d shows dry run on"      has 'Dry run: on' "$out"
   out=$(plain_menu x ^ 0)
@@ -459,12 +459,59 @@ if command -v python3 >/dev/null; then
   REPO_MANAGER_HOME=$S/suapp run config set selfUpdate false >/dev/null 2>&1
   out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu 0)
   check "menu update: can be turned off" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
-  check "menu update: menu shown"       test "$(items "$out")" = 16
+  check "menu update: menu shown"       test "$(items "$out")" = 17
   out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u)
   check "menu u: updates even when off" grep -q 'updated: 9.1.0 -> 9.2.0' <<<"$out"
   check "menu u: clone moved"           test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
   out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u ^ 0)
   check "menu u: up to date, menu stays" grep -q 'is up to date' <<<"$out"
+
+  # --- useFzf false prints the menu even where fzf works (a fake fzf that logs its calls and cancels)
+  mkdir -p "$S/fakefzf"
+  printf '#!/bin/sh\necho "$*" >>"%s/fzf.log"\ncase "$*" in *--filter*) exit 0 ;; esac\nexit 130\n' "$S" >"$S/fakefzf/fzf"
+  chmod +x "$S/fakefzf/fzf"
+  export REPO_MANAGER_HOME=$S/usefzfapp
+  out=$(PATH=$S/fakefzf:$PATH menu ^ 0)
+  check "useFzf: fzf used by default"   grep -q -- '--height' "$S/fzf.log"
+  check "useFzf: no printed menu"       test "$(items "$out")" = 0
+  run config set useFzf false >/dev/null 2>&1
+  rm -f "$S/fzf.log"
+  out=$(PATH=$S/fakefzf:$PATH menu ^ '\n' ^ 0)
+  check "useFzf false: menu printed"    test "$(items "$out")" = 34
+  check "useFzf false: fzf not run"     test ! -e "$S/fzf.log"
+  check "useFzf: bad value rejected"    test "$(run config set useFzf yes >/dev/null 2>&1; echo $?)" = 64
+
+  # --- settings screen (c): every change goes through config set / source / exclude
+  export REPO_MANAGER_HOME=$S/setapp
+  git init -q "$S/setsrc/one/r1"
+  git init -q "$S/setsrc/two/r2"
+  run source add one "$S/setsrc/one" >/dev/null 2>&1
+  run source add two "$S/setsrc/two" >/dev/null 2>&1
+  cfg() { jq -c "$1" "$REPO_MANAGER_HOME/config.json"; }
+  out=$(plain_menu c ^ 2 '\x15' '8\n' ^ 4 ^ 9 '\x15git.acme.io=gitlab\n' ^ n 'r1\n' ^ 0 ^ 0)
+  check "settings: number saved"        test "$(cfg .settings.jobs)" = 8
+  check "settings: bool toggled"        test "$(cfg .settings.includeNestedRepos)" = true
+  check "settings: map saved"           test "$(cfg .settings.hostProviders)" = '{"git.acme.io":"gitlab"}'
+  check "settings: exclusion added"     test "$(cfg .exclusions)" = '["r1"]'
+  check "settings: shows new value"     grep -qE '^ +2  jobs +8' <<<"$(tr -d '\r' <<<"$out")"
+  check "settings: back to the menu"    at_prompt "$out"
+  out=$(plain_menu c ^ 2 '\x15' '99\n' ^ m '1\n' ^ x '2\n' ^ 0 ^ 0)
+  check "settings: bad value reported"  has 'jobs must be 1-64' "$out"
+  check "settings: bad value not saved" test "$(cfg .settings.jobs)" = 8
+  check "settings: exclusion removed"   test "$(cfg .exclusions)" = '[]'
+  check "settings: source removed"      test "$(cfg '[.sources[].name]')" = '["one"]'
+  check "settings: menu kept open"      at_prompt "$out"
+  before=$(cksum <"$REPO_MANAGER_HOME/config.json")
+  out=$(plain_menu d ^ c ^ 4 ^ 8 '\x15\n' ^ 0 ^ 0)
+  check "settings: dry run saves nothing" test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+  check "settings: dry run says so"     has 'config set includeNestedRepos false' "$out"
+  run config set pruneDirs 'a, b  c' >/dev/null 2>&1
+  check "config set pruneDirs: list"    test "$(cfg .settings.pruneDirs)" = '["a","b","c"]'
+  run config set pruneDirs '' >/dev/null 2>&1
+  check "config set pruneDirs: empty"   test "$(cfg .settings.pruneDirs)" = '[]'
+  check "config set hostProviders: bad" test "$(run config set hostProviders 'nohost' >/dev/null 2>&1; echo $?)" = 64
+  run config set hostProviders 'Git.X.io=gitea' >/dev/null 2>&1
+  check "config set hostProviders: lowercased host" test "$(cfg .settings.hostProviders)" = '{"git.x.io":"gitea"}'
 
   # --- select sources, built-in picker
   export REPO_MANAGER_HOME=$S/pickapp
@@ -556,7 +603,7 @@ if command -v python3 >/dev/null; then
   chmod +x "$S/fakebin/fzf"
   out=$(PATH=$S/fakebin:$PATH menu ^ 0)
   check "fzf fails: exit 0"             test $? = 0
-  check "fzf fails: built-in menu"      test "$(items "$out")" = 16
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 17
 
   # --- real fzf, with options like the ones people set globally
   MY_FZF='--style full --height 75% --layout reverse --multi --border'
