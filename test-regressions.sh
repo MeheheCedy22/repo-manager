@@ -231,6 +231,31 @@ for o in $(grep -oE '^ +(-[a-z]\|)?--[a-z-]+\)' "$TOOL" | tr -d ' )' | tr '|' '\
   check "completion knows $o"         grep -qE -- "(^|[ '])${o}([ ']|\$)" <(run completion)
 done
 
+# --- split fzf layout: the helper that fzf runs for each key and for the preview, checked without fzf
+export REPO_MANAGER_HOME=$S/splitapp
+git init -q "$S/splitsrc/r1"
+run source add sp "$S/splitsrc" >/dev/null 2>&1
+SD=$S/splitdir
+mkdir -p "$SD"
+sp() { timeout 30 bash "$TOOL" -- __split "$@"; }
+check "split: hint before any command" grep -qF 'output of each command appears here' <(sp follow "$SD" 5)
+check "split: typing keys leave fzf"  test "$(sp key "$SD" s)" = accept
+check "split: a command starts"       test "$(sp key "$SD" 5)" = refresh-preview
+out=$(sp follow "$SD" 5)
+check "split: followed to the end"    grep -qF '(finished, exit code 0)' <<<"$out"
+check "split: command output shown"   grep -qF 'sp/r1' <<<"$out"
+git -C "$S/splitsrc/r1" remote add origin ssh://example.invalid/x.git
+GIT_SSH_COMMAND='sleep 2 #' sp key "$SD" 1 >/dev/null
+check "split: busy, second waits"     test "$(sp key "$SD" 5)" = refresh-preview
+check "split: busy, first kept"       grep -qF Fetch <(head -n 1 "$SD/out")
+out=$(sp follow "$SD" 1)
+check "split: busy note shown"        grep -qF '(Status waits: Fetch is still running)' <<<"$out"
+check "split: first one finished"     grep -qF '(finished, exit code' <<<"$out"
+check "fzfLayout: bad value rejected" test "$(run config set fzfLayout grid >/dev/null 2>&1; echo $?)" = 64
+run config set fzfLayout split >/dev/null 2>&1
+check "fzfLayout: saved"              test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = split
+check "completion: fzfLayout values"  test "$(comp config set fzfLayout s)" = split
+
 # --- menu: needs a terminal, which python3 provides here; skipped without it
 # --- report: columns stay aligned when a repository name is longer than the column
 export REPO_MANAGER_HOME=$S/reportapp
@@ -693,6 +718,12 @@ EOF
     out=$(fzf_menu s '@Select sources' '\x01' '\r' '@Repo Manager' 0)
     check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
     check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+    run config set fzfLayout split >/dev/null 2>&1
+    out=$(fzf_menu 8 '@finished, exit code' 0)
+    check "fzf split: output beside the menu" has '(finished, exit code 0)' "$out"
+    check "fzf split: no printed menu"   test "$(items "$out")" = 0
+    out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
+    check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
   else
     echo "skip  fzf menu checks (no usable fzf)"
   fi

@@ -78,6 +78,10 @@ Run it with no command in a terminal. Every key acts immediately, without Enter.
 
 ![The interactive menu in fzf: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
 
+With `config set fzfLayout split` (or `l` in the settings), the menu stays on the left and each command's output appears beside it as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. Esc waits for a running command to finish before it exits.
+
+![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
+
 Without `fzf`:
 
 ![The same menu printed, grouped into Repositories, Sources and Options](docs/menu.svg)
@@ -92,7 +96,7 @@ When the menu starts it checks for a new version of repo-manager by fast-forward
 
 Everything lives in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`):
 
-- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `useFzf`, `pruneDirs`, `hostProviders`)
+- `config.json`: sources, exclusions, settings (`maxDepth`, `jobs`, `networkTimeoutSeconds`, `includeNestedRepos`, `sshOptions`, `selfUpdate`, `useFzf`, `fzfLayout`, `pruneDirs`, `hostProviders`)
 - `state.json`: last known state per repo and branch
 - `logs/`: the 5 newest run logs
 - `lock/`: present while a fetch, pull, push or sync is running

@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.2.0"
+readonly VERSION="2.3.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -108,6 +108,9 @@ NET_TIMEOUT=$DEF_TIMEOUT
 INCLUDE_NESTED=0
 SELF_UPDATE=1
 USE_FZF=1
+FZF_LAYOUT=list
+SPLIT_DIR="" # the split menu's run outputs
+SELF="" # this script, as a full path
 SSH_OPTS=$DEF_SSH_OPTS
 PRUNE_DIRS=()
 EXCLUSIONS=()
@@ -167,6 +170,7 @@ cleanup() {
     kill_tree "$pid"
   done
   if [[ -n $TMP && -d $TMP ]]; then rm -rf -- "$TMP"; fi
+  if [[ -n $SPLIT_DIR && -d $SPLIT_DIR ]]; then rm -rf -- "$SPLIT_DIR"; fi
   release_lock
 }
 
@@ -231,6 +235,8 @@ CONFIGURATION COMMANDS
       selfUpdate BOOL            check for updates when the menu starts
       useFzf BOOL                use fzf for the menu if installed (default
                                  true; false prints the menu instead)
+      fzfLayout list|split       fzf menu layout; split shows each command's
+                                 output beside the menu
       pruneDirs "DIR ..."        folder names never searched for repositories
       hostProviders "HOST=NAME ..."  provider shown for your own git hosts
 
@@ -362,11 +368,20 @@ rotate_logs() {
   if (( ${#old[@]} )); then rm -f -- "${old[@]}" 2>/dev/null || true; fi
 }
 
+claim() { # path [content]: create the file only if it does not exist yet, atomically (O_EXCL); 1 = someone else has it
+  # not "mkdir": uutils coreutils (Ubuntu 26.04) mkdir can succeed in two processes at once for the same directory
+  local rc=0
+  set -C
+  { printf '%s\n' "${2:-}" >"$1"; } 2>/dev/null || rc=1
+  set +C
+  return "$rc"
+}
+
+lock_claim() { mkdir -p -- "$LOCK_DIR" 2>/dev/null; claim "$LOCK_DIR/pid" $$; } # the pid file is the lock; the dir stays for compatibility
+
 acquire_lock() { # 0 = acquired, 1 = held by someone else
   local pid
-  if mkdir -- "$LOCK_DIR" 2>/dev/null; then
-    echo $$ >"$LOCK_DIR/pid"; LOCK_HELD=1; return 0
-  fi
+  if lock_claim; then LOCK_HELD=1; return 0; fi
   pid=$(cat -- "$LOCK_DIR/pid" 2>/dev/null || true)
   if [[ -n $pid ]] && kill -0 "$pid" 2>/dev/null; then
     err "another $PROG is already running (pid $pid). If that is wrong: rm -rf '$LOCK_DIR'"
@@ -374,9 +389,7 @@ acquire_lock() { # 0 = acquired, 1 = held by someone else
   fi
   warn "removing stale lock (pid ${pid:-unknown} is gone)"
   rm -rf -- "$LOCK_DIR"
-  if mkdir -- "$LOCK_DIR" 2>/dev/null; then
-    echo $$ >"$LOCK_DIR/pid"; LOCK_HELD=1; return 0
-  fi
+  if lock_claim; then LOCK_HELD=1; return 0; fi
   err "could not acquire lock $LOCK_DIR"
   return 1
 }
@@ -451,7 +464,8 @@ load_config() {
     (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
                           (.includeNestedRepos // false), (.sshOptions // $s),
                           (if .selfUpdate == false then "false" else "true" end),
-                          (if .useFzf == false then "false" else "true" end) ] | .[] | tostring' "$CONFIG_FILE")
+                          (if .useFzf == false then "false" else "true" end),
+                          (if .fzfLayout == "split" then "split" else "list" end) ] | .[] | tostring' "$CONFIG_FILE")
   DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
   in_range "$DEPTH" 0 20 || die "config: settings.maxDepth must be an integer 0-20"
   in_range "$JOBS" 1 64 || die "config: settings.jobs must be an integer 1-64"
@@ -462,6 +476,7 @@ load_config() {
   if [[ ${v[5]} == false ]]; then SELF_UPDATE=0; fi
   USE_FZF=1
   if [[ ${v[6]} == false ]]; then USE_FZF=0; fi
+  FZF_LAYOUT=${v[7]}
 
   if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
 
@@ -660,17 +675,17 @@ git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
     NET_OUT="skipped: $W_HOST was unreachable earlier in this run" NET_RC=1
     return 0
   fi
-  # take one of HOST_SLOTS slots for this host (mkdir is atomic); holders always release, git_net is bounded by timeout
+  # take one of HOST_SLOTS slots for this host (claim is atomic); holders always release, git_net is bounded by timeout
   if [[ -n $W_HOST && $W_HOST != local ]]; then
     mkdir -p "$slots" 2>/dev/null
     while [[ -z $slot && -d $slots ]]; do
       for ((k = 0; k < HOST_SLOTS; k++)); do
-        if mkdir "$slots/$k" 2>/dev/null; then slot=$slots/$k; break; fi
+        if claim "$slots/$k"; then slot=$slots/$k; break; fi
       done
       if [[ -z $slot ]]; then sleep 0.2; fi
     done
     if [[ -e $mark ]]; then # marked while this repo waited for a slot
-      rmdir "$slot" 2>/dev/null
+      rm -f -- "$slot"
       NET_OUT="skipped: $W_HOST was unreachable earlier in this run" NET_RC=1
       return 0
     fi
@@ -683,7 +698,7 @@ git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
   fi
   NET_OUT=$("${pre[@]}" "${sshenv[@]}" git -C "$W_PATH" "$@" 2>&1)
   NET_RC=$?
-  if [[ -n $slot ]]; then rmdir "$slot" 2>/dev/null; fi
+  if [[ -n $slot ]]; then rm -f -- "$slot"; fi
   # with one remote the failure is that host's; with more, only if git names it (an ssh alias hides the real name)
   if (( NET_RC )) && [[ -n $W_HOST ]] && is_unreachable "$NET_OUT" &&
      { (( ${#W_REMOTES[@]} == 1 )) || [[ ${NET_OUT,,} == *"$W_HOST"* ]]; }; then
@@ -1507,6 +1522,9 @@ cmd_config() {
         useFzf)
                    [[ $val == true || $val == false ]] || usage_err "useFzf must be true or false"
                    json_edit "$CONFIG_FILE" --argjson v "$val" '.settings.useFzf = $v' ;;
+        fzfLayout)
+                   [[ $val == list || $val == split ]] || usage_err "fzfLayout must be list or split"
+                   json_edit "$CONFIG_FILE" --arg v "$val" '.settings.fzfLayout = $v' ;;
         pruneDirs) json_edit "$CONFIG_FILE" --arg v "$val" '.settings.pruneDirs = [$v | splits("[ ,]+") | select(length > 0)]' ;;
         hostProviders)
                    read -ra kvs <<<"${val//,/ }"
@@ -1815,6 +1833,7 @@ SETTING_ITEMS=(
   "7|useFzf|bool|"
   "8|pruneDirs|list|Folder names never searched, separated by spaces"
   "9|hostProviders|list|HOST=PROVIDER pairs, separated by spaces"
+  "l|fzfLayout|choice|list split"
 )
 
 menu_save() { # what to run, as words: shows it in a dry run; a subshell, because a rejected value must not close the menu
@@ -1843,15 +1862,16 @@ menu_pick_one() { # title, then items -> REPLY = the picked item; non-zero if ca
 }
 
 menu_settings() { # every setting, source and exclusion in config.json; changes are saved at once
-  local item k name kind prompt val line on title="Settings (saved to config.json)"
-  local -a vals=() srcs=() excl=() rows=()
+  local item k name kind prompt val line on i title="Settings (saved to config.json)"
+  local -a vals=() srcs=() excl=() rows=() kvs=()
   while true; do
     load_config
     mapfile -t vals < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" \
         --arg s "$DEF_SSH_OPTS" --argjson p "$DEF_PRUNE" '(.settings // {}) |
       (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t), (.includeNestedRepos == true), (.sshOptions // $s),
       (.selfUpdate != false), (.useFzf != false), ((.pruneDirs // $p) | join(" ")),
-      ((.hostProviders // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")) | tostring' "$CONFIG_FILE")
+      ((.hostProviders // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")),
+      (if .fzfLayout == "split" then "split" else "list" end) | tostring' "$CONFIG_FILE")
     mapfile -t excl < <(jq -r '(.exclusions // [])[]' "$CONFIG_FILE") # as saved, so remove finds them
     srcs=() on=""
     for line in "${SRC_LINES[@]}"; do
@@ -1861,9 +1881,9 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
     printf -v val '%s, ' "${excl[@]}"
     val=${val%, }
     rows=()
-    for item in "${SETTING_ITEMS[@]}"; do
-      IFS='|' read -r k name _ <<<"$item"
-      rows+=("$k|$name|${vals[k - 1]:-(none)}")
+    for i in "${!SETTING_ITEMS[@]}"; do
+      IFS='|' read -r k name _ <<<"${SETTING_ITEMS[i]}"
+      rows+=("$k|$name|${vals[i]:-(none)}")
     done
     rows+=("-|Sources|" "a|Add source|" "e|Enable sources|${on%, }" "x|Remove source|"
            "-|Exclusions|" "n|Add exclusion|" "m|Remove exclusion|${val:-(none)}" "-||" "0|Back|")
@@ -1877,11 +1897,20 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
     fi
     case ${MENU_KEY,,} in
       0|q|""|none|$'\e'|$'\x04') return 0 ;;
-      [1-9])
-        IFS='|' read -r k name kind prompt <<<"${SETTING_ITEMS[MENU_KEY - 1]}"
-        val=${vals[k - 1]}
+      [1-9]|l)
+        for i in "${!SETTING_ITEMS[@]}"; do
+          if [[ ${SETTING_ITEMS[i]%%|*} == "${MENU_KEY,,}" ]]; then break; fi
+        done
+        IFS='|' read -r k name kind prompt <<<"${SETTING_ITEMS[i]}"
+        val=${vals[i]}
         if [[ $kind == bool ]]; then
           if [[ $val == true ]]; then val=false; else val=true; fi
+        elif [[ $kind == choice ]]; then # the next of the choices listed in prompt
+          read -ra kvs <<<"$prompt"
+          for k in "${!kvs[@]}"; do
+            if [[ ${kvs[k]} == "$val" ]]; then break; fi
+          done
+          val=${kvs[(k + 1) % ${#kvs[@]}]}
         else
           menu_ask "  $prompt: " "$val" || continue
           if [[ $REPLY == "$val" ]] || [[ -z $REPLY && $kind != list ]]; then continue; fi # unchanged, or emptied: keep
@@ -1899,21 +1928,134 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
   done
 }
 
+# The split fzf menu: the menu on the left, the output of the last command on the right. Commands run in the background
+# (split_helper), so moving the cursor or redrawing the preview never interrupts them; while one runs, no other starts.
+split_alive() { [[ -e $1/pid && ! -e $1/rc ]] && kill -0 "$(<"$1/pid")" 2>/dev/null; } # dir: a command is running
+
+split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." prints fzf actions; "follow DIR KEY" prints the output
+  local action=$1 dir=$2 key=$3 line="" item k l h
+  local -a cmd=()
+  shift 3
+  case $key in
+    1) cmd=(fetch) ;; 2) cmd=(pull) ;; 3) cmd=(push) ;; 4) cmd=(sync) ;; 5) cmd=(status) ;;
+    6) cmd=(log) ;; 7) cmd=(report) ;; 8) cmd=(list) ;; 9) cmd=(source list) ;;
+  esac
+  for item in "${MENU_ITEMS[@]}"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == "$key" ]]; then break; fi
+    l="" h=""
+  done
+  if [[ $action == key ]]; then
+    if (( ${#cmd[@]} == 0 )); then echo accept; return 0; fi # typing, pickers and exit: the menu itself handles those
+    if split_alive "$dir"; then
+      printf '(%s waits: %s is still running)\n' "$l" "$(<"$dir/label")" >"$dir/note"
+      echo refresh-preview
+      return 0
+    fi
+    rm -f -- "$dir/note" "$dir/rc" "$dir/pid"
+    printf '%s' "$l" >"$dir/label"
+    printf '%s  (%s %s)\n\n' "$l" "$PROG" "${cmd[*]}" >"$dir/out"
+    # stdin and stdout away from fzf, which would otherwise wait for the command to end
+    ( rc=0; bash "$SELF" --color always "$@" "${cmd[@]}" || rc=$?; echo "$rc" >"$dir/rc" ) </dev/null >>"$dir/out" 2>&1 & # || rc: errexit
+    echo $! >"$dir/pid"
+    echo refresh-preview
+    return 0
+  fi
+  # follow: the output so far, then new lines until the command ends
+  if [[ ! -e $dir/out ]]; then
+    printf '%s\n\n%s\n%s\n' "${l:-Repo Manager}${h:+: $h}" "The output of each command appears here." \
+      "Press its key, or Enter on it. While one runs, the others wait."
+    return 0
+  fi
+  exec 3<"$dir/out"
+  while true; do
+    if IFS= read -r line <&3; then printf '%s\n' "$line"; continue; fi
+    if [[ -n $line ]]; then printf '%s' "$line"; fi # a line still being written: the rest follows
+    if [[ -e $dir/note && ! -e $dir/rc ]]; then cat -- "$dir/note"; rm -f -- "$dir/note"; fi # at the end, where it is seen
+    if [[ -e $dir/rc ]]; then
+      cat <&3
+      printf '\n(finished, exit code %s)\n' "$(<"$dir/rc")"
+      return 0
+    fi
+    if ! kill -0 "$(<"$dir/pid")" 2>/dev/null; then cat <&3; return 0; fi
+    sleep 0.2
+  done
+}
+
+menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
+  local item k l h w input="" keys="" out rc=0 run base status pw
+  local -a args=() binds=()
+  # the session's choices, for the commands started beside the menu
+  for k in "${FILTER_SOURCES[@]}"; do args+=(-s "$k"); done
+  for k in "${PATHS[@]}"; do args+=(-p "$k"); done
+  for k in "${FILTERS[@]}"; do args+=(-f "$k"); done
+  if [[ -n $PROVIDER_FILTER ]]; then args+=(--provider "$PROVIDER_FILTER"); fi
+  if [[ -n $OPT_DEPTH ]]; then args+=(-d "$OPT_DEPTH"); fi
+  if [[ -n $OPT_JOBS ]]; then args+=(-j "$OPT_JOBS"); fi
+  if (( DRY_RUN )); then args+=(-n); fi
+  if (( VERBOSE )); then args+=(-v); fi
+  if (( QUIET )); then args+=(-q); fi
+  if (( PULL_FETCH )); then args+=(--fetch); fi
+  base=$(printf '%q ' bash "$SELF" -- __split)
+  w=$(menu_label_width "${MENU_ITEMS[@]}")
+  for item in "${MENU_ITEMS[@]}"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == - ]]; then continue; fi
+    printf -v input '%s%s  %-*s\n' "$input" "$k" "$w" "$l"
+    if [[ $k == [1-9] ]]; then
+      binds+=(--bind "$k:transform($base key $(printf '%q ' "$SPLIT_DIR" "$k" "${args[@]}"))")
+    else
+      keys+=$k,
+    fi
+  done
+  run="$base key $(printf '%q' "$SPLIT_DIR") {1} $(printf '%q ' "${args[@]}")"
+  status=$(menu_status) # on two lines: the menu column is narrow
+  # the menu column keeps about 34 columns (with the pane border), the output gets the rest
+  pw=$(stty size </dev/tty 2>/dev/null || true)
+  pw=${pw#* }
+  if is_uint "$pw" && (( pw > 74 )); then pw=$((pw - 34)); else pw=60%; fi
+  menu_flush
+  out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-input --cycle --with-shell='bash -c' \
+          --header="Repo Manager $VERSION"$'\n'"${status/  $SEP  /$'\n'}" --expect="${keys}q" \
+          --preview="$base follow $(printf '%q' "$SPLIT_DIR") {1}" --preview-window="right,$pw,follow,wrap" \
+          --bind="enter:transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
+  case $rc in
+    0) ;;
+    1|130) MENU_KEY=none; return 0 ;;
+    *) FZF_OK=0; return 1 ;;
+  esac
+  k=${out%%$'\n'*}
+  item=${out#*$'\n'}
+  MENU_KEY=${k:-${item%% *}}
+}
+
+split_wait() { # before leaving the menu: a command started beside it finishes first
+  if [[ -n $SPLIT_DIR ]] && split_alive "$SPLIT_DIR"; then
+    note "Waiting for $(<"$SPLIT_DIR/label") to finish..."
+    while split_alive "$SPLIT_DIR"; do sleep 0.3; done
+    cat -- "$SPLIT_DIR/out"
+  fi
+}
+
 interactive_menu() { # the full menu after every command: in fzf when usable, otherwise printed
   load_config
   if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
+  SELF=$(fullpath "$0")
   while true; do
     load_config
-    if (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(menu_status)" "${MENU_ITEMS[@]}"; then
+    if (( FZF_OK )) && [[ $FZF_LAYOUT == split ]]; then
+      if [[ -z $SPLIT_DIR ]]; then SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX"); fi
+      if ! menu_split; then continue; fi # fzf failed: FZF_OK is 0 now, so the printed menu follows
+    elif (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(menu_status)" "${MENU_ITEMS[@]}"; then
       :
     else
       menu_print
       menu_read_key || return 0
     fi
     case ${MENU_KEY,,} in
-      0|q|none|$'\x04') return 0 ;; # none: Esc in fzf
+      0|q|none|$'\x04') split_wait; return 0 ;; # none: Esc in fzf
       "") ;; # Enter: show the menu again
       1) menu_repos fetch "Fetch" ;;
       2) menu_repos pull "Pull" ;;
@@ -2026,10 +2168,11 @@ _repo_manager() {
     2:exclude:remove|2:exclude:rm)
       if [[ -r $cfg ]]; then _repo_manager_match "$cur" < <(jq -r '(.exclusions // [])[]' "$cfg" 2>/dev/null); fi ;;
     2:config:set) mapfile -t COMPREPLY < <(compgen -W 'maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
-           selfUpdate useFzf pruneDirs hostProviders' -- "$cur") ;;
+           selfUpdate useFzf fzfLayout pruneDirs hostProviders' -- "$cur") ;;
     3:config:set)
       case ${pos[2]} in
         includeNestedRepos|selfUpdate|useFzf) mapfile -t COMPREPLY < <(compgen -W 'true false' -- "$cur") ;;
+        fzfLayout) mapfile -t COMPREPLY < <(compgen -W 'list split' -- "$cur") ;;
       esac ;;
   esac
   return 0
@@ -2041,6 +2184,7 @@ EOF
 main() {
   parse_args "$@"
   if [[ $CMD == completion ]]; then completion_script; exit 0; fi # before setup: no app dir, no config, no log
+  if [[ $CMD == __split ]]; then SELF=$(fullpath "$0"); split_helper "${SUBARGS[@]}"; exit 0; fi # internal: the split fzf menu
   setup_ui
   require_tools
   ensure_app_dirs

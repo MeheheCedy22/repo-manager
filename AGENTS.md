@@ -27,7 +27,7 @@ repo-manager.sh [options] <command>
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) choose which sources are enabled (`e`: saved to `config.json`) and edit every setting, source and exclusion (`c`: `menu_settings`, which saves through `cmd_config`/`cmd_source`/`cmd_exclude` in a subshell, so validation is shared and a rejected value keeps the menu open). Every menu key acts at once, without Enter. After every command the full menu comes back: in `fzf` if usable and `settings.useFzf` is not false (Esc exits, or goes back from Settings), otherwise printed (`false` also keeps fzf out of the `s`/`e` pickers). Keys typed while a command runs are flushed (`menu_flush`) before the next menu reads keys, fzf included.
+With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) choose which sources are enabled (`e`: saved to `config.json`) and edit every setting, source and exclusion (`c`: `menu_settings`, which saves through `cmd_config`/`cmd_source`/`cmd_exclude` in a subshell, so validation is shared and a rejected value keeps the menu open). Every menu key acts at once, without Enter. After every command the full menu comes back: in `fzf` if usable and `settings.useFzf` is not false (Esc exits, or goes back from Settings), otherwise printed (`false` also keeps fzf out of the `s`/`e` pickers). With `settings.fzfLayout` `split`, `menu_split` keeps fzf open with the output in its preview pane: keys 1-9 and Enter go through `transform` to `split_helper` (internal command `-- __split`, run before any setup), which starts the command in the background (output in `$SPLIT_DIR`) and refuses a second one while one runs; the preview follows the output. Other keys leave fzf as usual. Keys typed while a command runs are flushed (`menu_flush`) before the next menu reads keys, fzf included.
 
 Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
@@ -58,7 +58,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 
 ```json
 { "version": 2,
-  "settings": { "maxDepth": 4, "jobs": 16, "networkTimeoutSeconds": 120, "includeNestedRepos": false, "selfUpdate": true, "useFzf": true,
+  "settings": { "maxDepth": 4, "jobs": 16, "networkTimeoutSeconds": 120, "includeNestedRepos": false, "selfUpdate": true, "useFzf": true, "fzfLayout": "list",
                 "sshOptions": "-o BatchMode=yes -o ConnectTimeout=15 ...", "pruneDirs": ["node_modules"],
                 "hostProviders": { "git.example.com": "gitlab" } },
   "sources": [ { "name": "work", "path": "/abs/path", "maxDepth": 2, "enabled": true } ],
@@ -72,7 +72,8 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Script runs with `set -Eeuo pipefail` and `inherit_errexit`. Use `if` instead of a trailing `[[ ]] && cmd`, use `x=$((x+1))` instead of a bare `((x++))`, and split `local x; x=$(...)`.
 - Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`/`usage_err` exit directly.
 - Workers run with `set +e` and `trap - ERR`; they must never abort the other repos. A missing result file is turned into an error entry by `synth_crash`.
-- Network calls take one of `HOST_SLOTS` (8) per-host slots (`mkdir` in `$TMP/hosts/<host>/`), whatever `--jobs` is: sshd drops connections past its default `MaxStartups` of 10. A dropped connection (`kex_exchange_identification`, `Connection closed by`) is retried once after a random 2-4 s.
+- Never use `mkdir` as a lock: uutils coreutils (Ubuntu 26.04) `mkdir` can succeed in two processes at once. Use `claim FILE`, which relies on bash's noclobber (`O_EXCL`). The run lock is the `lock/pid` file claimed this way; the `lock/` dir stays for compatibility.
+- Network calls take one of `HOST_SLOTS` (8) per-host slots (files claimed with `claim` in `$TMP/hosts/<host>/`), whatever `--jobs` is: sshd drops connections past its default `MaxStartups` of 10. A dropped connection (`kex_exchange_identification`, `Connection closed by`) is retried once after a random 2-4 s.
 - A host that fails with a resolve or connect error (`is_unreachable`) is not retried, and `git_net` marks it in `$TMP/unreachable/` so later repos on that host in the same run are skipped. Only single-remote repos mark without git naming the host (ssh aliases hide the real name).
 - `export LC_ALL=C` is set after UI setup so git messages can be pattern-matched in `classify_git_error`. Add new patterns there rather than parsing raw git output elsewhere.
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
