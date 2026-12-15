@@ -4,11 +4,11 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.0.0).
+- `repo-manager.sh` - the whole tool (single file, v2.1.0). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
-- `docs/*.svg` - README screenshots, rendered from a demo sandbox with made-up repos (never from real ones). Regenerate them when the output they show changes.
+- `docs/*.svg` - README screenshots: real terminal screens captured in `tmux` (default fzf look, no `FZF_DEFAULT_OPTS` or `PROMPT_COMMAND`) from a demo sandbox with made-up repos, never from real ones. Regenerate them when the output they show changes.
 - Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
 
 ## Requirements
@@ -27,7 +27,7 @@ repo-manager.sh [options] <command>
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
-With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) choose which sources are enabled (`e`: saved to `config.json`) and edit every setting, source and exclusion (`c`: `menu_settings`, which saves through `cmd_config`/`cmd_source`/`cmd_exclude` in a subshell, so validation is shared and a rejected value keeps the menu open). Every menu key acts at once, without Enter. Command output stays on screen with a short key list below it; Enter opens the full menu (in `fzf` if usable and `settings.useFzf` is not false, otherwise printed; `false` also keeps fzf out of the `s`/`e` pickers).
+With no command in a terminal it opens an interactive single-column menu, which can also add sources, select which sources to run on (`s`: for that session only; nothing is saved, and `-s` preselects) choose which sources are enabled (`e`: saved to `config.json`) and edit every setting, source and exclusion (`c`: `menu_settings`, which saves through `cmd_config`/`cmd_source`/`cmd_exclude` in a subshell, so validation is shared and a rejected value keeps the menu open). Every menu key acts at once, without Enter. After every command the full menu comes back: in `fzf` if usable and `settings.useFzf` is not false (Esc exits, or goes back from Settings), otherwise printed (`false` also keeps fzf out of the `s`/`e` pickers). Keys typed while a command runs are flushed (`menu_flush`) before the next menu reads keys, fzf included.
 
 Path arguments (`source add`, `-p`, `exclude`, the menu) may be relative or start with `~`. They resolve against the current directory and are saved as full paths.
 
@@ -79,7 +79,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
 - Self-update (`self_update`) fast-forwards the clone the script lives in (symlinks followed), only with plain git and the same safety rules as `w_pull`, then exits. Automatic only at menu start (not with `-n`, not when `settings.selfUpdate` is false), never for CLI commands; menu key `u` and the `self-update` command run it on demand. `test-regressions.sh` runs a copy of the script outside any clone so tests never update this checkout.
-- Table columns (repo lines, branch lines, `list`, `source list`, `report`, menu) are exactly as wide as their longest value or header; never add fixed widths. `--help` stays within 80 columns.
+- Table columns (repo lines, branch lines, `list`, `source list`, `report`, menu) are exactly as wide as their longest value or header; never add fixed widths. `--help` and every menu screen (main menu, Settings, pickers, fzf headers and lines) stay within 80 columns (`MENU_COLS`): long values are cut with `fit`, which counts characters in the user's locale.
 - Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).
 - A branch being rebased or bisected has an empty `%(worktreepath)` because HEAD is detached, so `w_find_held` reads `head-name` and `BISECT_START` in every worktree. Do not rely on git refusing the update: git 2.25 moves the ref anyway.
 - Convert user paths with `fullpath` (may not exist yet) or `abspath` (must be an existing directory). Never use a bare `cd` on a relative path: with `CDPATH` set it goes elsewhere and prints the directory.
@@ -97,7 +97,7 @@ No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MA
 3. Run `sync -n`, `sync`, `sync -q` (second run must be a no-op), `--json | jq`, lock held (exit 3), stale lock, `-j 8` over ~60 repos (output order must stay sorted), SIGINT (no leftover tmp dir, lock or child processes), v1 config migration.
 4. `bash -n repo-manager.sh && shellcheck repo-manager.sh` must be clean, and `bash test-regressions.sh` must pass.
 
-Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). They send each key once the screen has been quiet, because keys sent all at once get lost when readline switches terminal modes, and the menu deliberately forgets keys pressed while a command runs. A bogus `FZF_DEFAULT_OPTS` forces the fallback menu even where `fzf` is installed.
+Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). With fzf, a command leads back to fzf, not to the prompt, so those checks wait for `@Repo Manager` instead of `^`. They send each key once the screen has been quiet, because keys sent all at once get lost when readline switches terminal modes, and the menu deliberately forgets keys pressed while a command runs. A bogus `FZF_DEFAULT_OPTS` forces the fallback menu even where `fzf` is installed.
 
 SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
 

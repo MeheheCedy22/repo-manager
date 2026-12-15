@@ -1,63 +1,65 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="632" height="611" viewBox="0 0 632 611" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14">
-<rect width="632" height="611" rx="8" fill="#0d1117"/>
-<rect x=".5" y=".5" width="631" height="610" rx="8" fill="none" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="708" height="628" viewBox="0 0 708 628" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,'DejaVu Sans Mono',monospace" font-size="14">
+<rect width="708" height="628" rx="8" fill="#0d1117"/>
+<rect x=".5" y=".5" width="707" height="627" rx="8" fill="none" stroke="#30363d"/>
 <circle cx="18" cy="16" r="6" fill="#ff5f57"/><circle cx="38" cy="16" r="6" fill="#febc2e"/><circle cx="58" cy="16" r="6" fill="#28c840"/>
-<text x="316.0" y="20" fill="#8b949e" font-size="12" text-anchor="middle">repo-manager</text>
-<text x="18.0" y="56" textLength="16.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#7ee787" font-weight="bold">$ </text>
-<text x="34.8" y="56" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">repo-manager</text>
-<text x="34.8" y="94" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd" font-weight="bold">Repo Manager</text>
-<text x="144.0" y="94" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">2.0.0</text>
-<text x="34.8" y="113" textLength="436.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">────────────────────────────────────────────────────</text>
-<text x="34.8" y="132" textLength="344.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">Sources: all enabled (2)  ·  Dry run: off</text>
-<text x="34.8" y="170" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Repositories</text>
-<text x="43.2" y="189" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">1</text>
-<text x="51.6" y="189" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Fetch           </text>
-<text x="202.8" y="189" textLength="277.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">download updates from all remotes</text>
-<text x="43.2" y="208" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">2</text>
-<text x="51.6" y="208" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Pull            </text>
-<text x="202.8" y="208" textLength="310.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">fast-forward branches that are behind</text>
-<text x="43.2" y="227" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">3</text>
-<text x="51.6" y="227" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Push            </text>
-<text x="202.8" y="227" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">send branches that are ahead</text>
-<text x="43.2" y="246" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">4</text>
-<text x="51.6" y="246" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Sync            </text>
-<text x="202.8" y="246" textLength="268.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">fetch, pull and push in one pass</text>
-<text x="43.2" y="265" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">5</text>
-<text x="51.6" y="265" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Status          </text>
-<text x="202.8" y="265" textLength="285.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">uncommitted changes, ahead, behind</text>
-<text x="43.2" y="284" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">6</text>
-<text x="51.6" y="284" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Last commit     </text>
-<text x="202.8" y="284" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">newest commit per repository</text>
-<text x="43.2" y="303" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">7</text>
-<text x="51.6" y="303" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Report          </text>
-<text x="202.8" y="303" textLength="252.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">last saved state, no git calls</text>
-<text x="43.2" y="322" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">8</text>
-<text x="51.6" y="322" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  List            </text>
-<text x="202.8" y="322" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">discovered repositories</text>
-<text x="34.8" y="360" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Sources</text>
-<text x="43.2" y="379" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">9</text>
-<text x="51.6" y="379" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Show sources    </text>
-<text x="202.8" y="379" textLength="184.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">names, paths and depth</text>
-<text x="43.2" y="398" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">r</text>
-<text x="51.6" y="398" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Rescan sources  </text>
-<text x="202.8" y="398" textLength="378.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">find new and removed repositories, no network</text>
-<text x="43.2" y="417" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">s</text>
-<text x="51.6" y="417" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Select sources  </text>
-<text x="202.8" y="417" textLength="226.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">choose which ones to run on</text>
-<text x="43.2" y="436" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">e</text>
-<text x="51.6" y="436" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Enable sources  </text>
-<text x="202.8" y="436" textLength="361.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">choose which ones are on at startup (saved)</text>
-<text x="43.2" y="455" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">a</text>
-<text x="51.6" y="455" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Add source      </text>
-<text x="202.8" y="455" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">add a directory to scan</text>
-<text x="34.8" y="493" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Options</text>
-<text x="43.2" y="512" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">d</text>
-<text x="51.6" y="512" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Dry run         </text>
-<text x="202.8" y="512" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">turn on or off</text>
-<text x="43.2" y="531" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">u</text>
-<text x="51.6" y="531" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Self-update     </text>
-<text x="202.8" y="531" textLength="411.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">update repo-manager from its git clone, then exit</text>
-<text x="43.2" y="550" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">0</text>
-<text x="51.6" y="550" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Exit            </text>
-<text x="34.8" y="588" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">❯</text>
+<text x="354.0" y="20" fill="#8b949e" font-size="12" text-anchor="middle">repo-manager (without fzf)</text>
+<text x="18.0" y="55" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">$ repo-manager</text>
+<text x="34.8" y="93" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd" font-weight="bold">Repo Manager</text>
+<text x="144.0" y="93" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">2.1.0</text>
+<text x="34.8" y="112" textLength="436.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">────────────────────────────────────────────────────</text>
+<text x="34.8" y="131" textLength="344.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">Sources: all enabled (2)  ·  Dry run: off</text>
+<text x="34.8" y="169" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Repositories</text>
+<text x="43.2" y="188" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">1</text>
+<text x="51.6" y="188" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Fetch           </text>
+<text x="202.8" y="188" textLength="277.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">download updates from all remotes</text>
+<text x="43.2" y="207" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">2</text>
+<text x="51.6" y="207" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Pull            </text>
+<text x="202.8" y="207" textLength="310.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">fast-forward branches that are behind</text>
+<text x="43.2" y="226" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">3</text>
+<text x="51.6" y="226" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Push            </text>
+<text x="202.8" y="226" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">send branches that are ahead</text>
+<text x="43.2" y="245" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">4</text>
+<text x="51.6" y="245" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Sync            </text>
+<text x="202.8" y="245" textLength="268.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">fetch, pull and push in one pass</text>
+<text x="43.2" y="264" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">5</text>
+<text x="51.6" y="264" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Status          </text>
+<text x="202.8" y="264" textLength="285.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">uncommitted changes, ahead, behind</text>
+<text x="43.2" y="283" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">6</text>
+<text x="51.6" y="283" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Last commit     </text>
+<text x="202.8" y="283" textLength="235.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">newest commit per repository</text>
+<text x="43.2" y="302" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">7</text>
+<text x="51.6" y="302" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Report          </text>
+<text x="202.8" y="302" textLength="252.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">last saved state, no git calls</text>
+<text x="43.2" y="321" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">8</text>
+<text x="51.6" y="321" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  List            </text>
+<text x="202.8" y="321" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">discovered repositories</text>
+<text x="34.8" y="359" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Sources</text>
+<text x="43.2" y="378" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">9</text>
+<text x="51.6" y="378" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Show sources    </text>
+<text x="202.8" y="378" textLength="184.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">names, paths and depth</text>
+<text x="43.2" y="397" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">r</text>
+<text x="51.6" y="397" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Rescan sources  </text>
+<text x="202.8" y="397" textLength="378.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">find new and removed repositories, no network</text>
+<text x="43.2" y="416" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">s</text>
+<text x="51.6" y="416" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Select sources  </text>
+<text x="202.8" y="416" textLength="226.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">choose which ones to run on</text>
+<text x="43.2" y="435" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">e</text>
+<text x="51.6" y="435" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Enable sources  </text>
+<text x="202.8" y="435" textLength="361.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">choose which ones are on at startup (saved)</text>
+<text x="43.2" y="454" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">a</text>
+<text x="51.6" y="454" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Add source      </text>
+<text x="202.8" y="454" textLength="193.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">add a directory to scan</text>
+<text x="34.8" y="492" textLength="58.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Options</text>
+<text x="43.2" y="511" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">c</text>
+<text x="51.6" y="511" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Settings        </text>
+<text x="202.8" y="511" textLength="394.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">change settings, sources and exclusions (saved)</text>
+<text x="43.2" y="530" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">d</text>
+<text x="51.6" y="530" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Dry run         </text>
+<text x="202.8" y="530" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">turn on or off</text>
+<text x="43.2" y="549" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">u</text>
+<text x="51.6" y="549" textLength="151.2" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Self-update     </text>
+<text x="202.8" y="549" textLength="411.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">update repo-manager from its git clone, then exit</text>
+<text x="43.2" y="568" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">0</text>
+<text x="51.6" y="568" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">  Exit</text>
+<text x="34.8" y="606" textLength="8.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd">❯</text>
 </svg>

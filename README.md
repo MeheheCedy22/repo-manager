@@ -63,9 +63,17 @@ Exit codes: `0` ok, `1` fatal, `2` finished with per-repo errors, `3` another ru
 
 ## Interactive menu
 
-Run it with no command in a terminal. Every key acts immediately, without Enter. Enter opens the full menu (in `fzf` if installed; `config set useFzf false` prints it instead, as below). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+Run it with no command in a terminal. Every key acts immediately, without Enter. The menu opens in `fzf` if it is installed (Esc exits) and comes back after every command; without `fzf`, or with `config set useFzf false`, the same menu is printed instead (both shown below). From the menu you can also add sources, rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
 
-![The interactive menu: numbered commands, source management and options, each run by a single key](docs/menu.svg)
+![The interactive menu in fzf: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
+
+Without `fzf`:
+
+![The same menu printed, grouped into Repositories, Sources and Options](docs/menu.svg)
+
+`c` opens the settings:
+
+![The settings screen: every setting with its current value, plus adding, enabling and removing sources and exclusions](docs/settings.svg)
 
 When the menu starts it checks for a new version of repo-manager by fast-forwarding the git clone it runs from (same rules as for your repos: never with local changes or local commits, at most about 5 s when offline). If it updated, it says so and exits; run it again to use the new version. `config set selfUpdate false` turns the check off, and `-n` skips it. Command-line commands never update themselves; use `repo-manager self-update`, or press `u` in the menu (works even with the check turned off).
 

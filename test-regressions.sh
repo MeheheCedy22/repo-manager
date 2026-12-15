@@ -377,7 +377,8 @@ menu() { timeout 25 python3 -I -c "$DRIVER" "$@" -- bash "$TOOL" --color never "
 plain_menu() { FZF_DEFAULT_OPTS=--not-an-option menu ^ "$@"; } # fzf rejects this, which forces the built-in menu
 has() { grep -qF -- "$1" <<<"$2"; }
 hasnt() { ! grep -qF -- "$1" <<<"$2"; }
-at_prompt() { has 'Enter menu' "$1"; } # back at the key list, instead of having exited
+at_prompt() { tr -d '\r' <<<"$1" | tail -n 4 | grep -q '0  Exit'; } # the menu was printed again, instead of having exited
+widest() { python3 -I -c 'import re, sys; print(max(len(l) for l in re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\r", "", sys.stdin.read()).splitlines()))' <<<"$1"; }
 items() { grep -cE '^ +[0-9a-z]  ' <<<"$1"; }
 heads() { tr -d '\r' <<<"$2" | grep -cE "^  $1\$"; } # "  Pull" alone on a line: the title printed when a command runs
 status_is() { grep 'Sources:' <<<"$2" | tail -1 | grep -qF -- "$1  "; }
@@ -481,6 +482,18 @@ if command -v python3 >/dev/null; then
   check "useFzf false: fzf not run"     test ! -e "$S/fzf.log"
   check "useFzf: bad value rejected"    test "$(run config set useFzf yes >/dev/null 2>&1; echo $?)" = 64
 
+  # --- keys pressed while a command runs never reach the fzf menu that opens after it
+  cat >"$S/fakefzf/fzf" <<EOF
+#!/usr/bin/env bash
+case "\$*" in *--filter*) exit 0 ;; esac
+if [[ ! -e $S/ff.once ]]; then touch "$S/ff.once"; printf '1\n1  Fetch\n'; exit 0; fi
+k=; IFS= read -r -s -n 1 -t 1.5 k </dev/tty; echo "got:[\$k]" >>"$S/ff.log"; exit 130
+EOF
+  export REPO_MANAGER_HOME=$S/hangapp
+  out=$(GIT_SSH_COMMAND='sleep 1 #' PATH=$S/fakefzf:$PATH menu '@Fetch' 3)
+  check "fzf: early key was forgotten"  test "$(cat "$S/ff.log" 2>/dev/null)" = 'got:[]'
+  check "fzf: push did not run"         test "$(heads Push "$out")" = 0
+
   # --- settings screen (c): every change goes through config set / source / exclude
   export REPO_MANAGER_HOME=$S/setapp
   git init -q "$S/setsrc/one/r1"
@@ -512,6 +525,16 @@ if command -v python3 >/dev/null; then
   check "config set hostProviders: bad" test "$(run config set hostProviders 'nohost' >/dev/null 2>&1; echo $?)" = 64
   run config set hostProviders 'Git.X.io=gitea' >/dev/null 2>&1
   check "config set hostProviders: lowercased host" test "$(cfg .settings.hostProviders)" = '{"git.x.io":"gitea"}'
+  # every menu screen fits in 80 columns, even with long values and paths
+  run config set sshOptions "$(printf -- '-o ServerAliveInterval=15 %.0s' 1 2 3 4 5 6)" >/dev/null 2>&1
+  run config set pruneDirs "$(printf 'node_modules%s ' 1 2 3 4 5 6 7 8)" >/dev/null 2>&1
+  long=$S/setsrc/a-very-long-directory-name-that-goes-on-and-on/and-on-and-on/and-even-further
+  mkdir -p "$long"
+  run source add long-source-name "$long" >/dev/null 2>&1
+  run exclude add "$long/one" >/dev/null 2>&1
+  out=$(plain_menu c ^ m '\n' ^ x '\n' ^ e '\n' ^ 0 ^ s '\n' ^ 0)
+  check "menu: fits in 80 columns"      test "$(widest "$out")" -le 80
+  check "menu: long values are cut"     has 'sshOptions' "$out"
 
   # --- select sources, built-in picker
   export REPO_MANAGER_HOME=$S/pickapp
@@ -613,27 +636,34 @@ if command -v python3 >/dev/null; then
     for n in a b c; do run source add "$n" "$S/pick/$n" >/dev/null 2>&1; done
     run source disable c >/dev/null 2>&1
     before=$(cksum <"$REPO_MANAGER_HOME/config.json")
-    out=$(fzf_menu 5 ^ 0)
+    out=$(fzf_menu 5 '@Repo Manager' 0)
     check "fzf: exit 0"                  test $? = 0
     check "fzf: number key runs at once" test "$(heads Status "$out")" = 1
-    out=$(fzf_menu '\x1b[B' '\r' ^ 0)
+    check "fzf: back in fzf afterwards"  test "$(tr -d '\r' <<<"$out" | grep -c 'Repo Manager')" -ge 2
+    check "fzf: no printed menu"         test "$(items "$out")" = 0
+    out=$(fzf_menu '\x1b[B' '\r' '@Repo Manager' 0)
     check "fzf: arrow and Enter pick"    test "$(heads Pull "$out")" = 1
-    out=$(fzf_menu '\x1b' ^ 0)
-    check "fzf: Esc leaves the menu"     at_prompt "$out"
+    out=$(fzf_menu '\x1b')
+    check "fzf: Esc exits"               test $? = 0
     check "fzf: Esc runs nothing"        test "$(heads Fetch "$out")" = 0
     fzf_menu q >/dev/null
     check "fzf: q exits"                 test $? = 0
-    out=$(fzf_menu d ^ 0)
+    out=$(fzf_menu d '@Repo Manager' 0)
     check "fzf: letter keys work"        has 'Dry run: on' "$out"
-    out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' ^ 8 ^ 0)
+    out=$(fzf_menu c '@Settings' 2 '\x15' '9\r' '@Settings' '\x1b' '@Repo Manager' 0)
+    check "fzf: settings in fzf"         test "$(jq .settings.jobs "$REPO_MANAGER_HOME/config.json")" = 9
+    check "fzf: settings, no printed list" test "$(items "$out")" = 0
+    run config set jobs 16 >/dev/null 2>&1
+    before=$(cksum <"$REPO_MANAGER_HOME/config.json")
+    out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' '@Repo Manager' 8 '@Repo Manager' 0)
     check "fzf: enabled are preselected" status_is 'Sources: a' "$out"
     check "fzf: runs on the selection"   has /pick/a/ra "$out"
     check "fzf: not on the others"       hasnt /pick/b/rb "$out"
-    out=$(fzf_menu s '@Select sources' '\t' '\r' ^ '\r' '@Repo Manager' s '@Select sources' '\r' ^ 0)
+    out=$(fzf_menu s '@Select sources' '\t' '\r' '@Repo Manager' s '@Select sources' '\r' '@Repo Manager' 0)
     check "fzf: current ones preselected" status_is 'Sources: b' "$out"
-    out=$(fzf_menu s '@Select sources' '\x1b' ^ 0)
+    out=$(fzf_menu s '@Select sources' '\x1b' '@Repo Manager' 0)
     check "fzf: Esc keeps the selection" status_is 'all enabled (2)' "$out"
-    out=$(fzf_menu s '@Select sources' '\x01' '\r' ^ 0)
+    out=$(fzf_menu s '@Select sources' '\x01' '\r' '@Repo Manager' 0)
     check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
     check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   else

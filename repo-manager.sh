@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.0.0"
+readonly VERSION="2.1.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -118,13 +118,13 @@ TIMEOUT_BIN=""
 # ------------------------------------------------------------------ UI
 C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST=''
 E_RED='' E_YEL='' E_RST=''
-SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>'
+SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...'
 
 setup_ui() {
   local lc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
   lc=${lc,,}
   if [[ $lc == *utf-8* || $lc == *utf8* ]]; then
-    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯'
+    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯' SYM_MORE='…'
   fi
   if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
     if [[ -t 1 || $COLOR_MODE == always ]]; then
@@ -1545,15 +1545,41 @@ MENU_ITEMS=(
 )
 MENU_KEY=""
 FZF_OK=0
-MENU_LW=0 # label column width: the longest label
-for _item in "${MENU_ITEMS[@]}"; do
-  IFS='|' read -r _k _l _ <<<"$_item"
-  if [[ $_k != - ]] && (( ${#_l} > MENU_LW )); then MENU_LW=${#_l}; fi
-done
-unset _item _k _l
+MENU_COLS=80 # every menu screen fits in this many columns; longer values are cut
 
 menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
-menu_item() { printf '   %s%s%s  %-*s  %s%s%s\n' "$C_CYN" "$1" "$C_RST" "$MENU_LW" "$2" "$C_DIM" "${3:-}" "$C_RST"; }
+fit() { # text max -> text, cut to max characters with an ellipsis (counted in the user's locale, not in bytes)
+  local LC_ALL=$USER_LC_ALL t=$1
+  if (( ${#t} > $2 )); then t=${t:0:$2-${#SYM_MORE}}$SYM_MORE; fi
+  printf '%s' "$t"
+}
+
+menu_label_width() { # items (key|label|...) -> the longest label
+  local item k l w=0
+  for item in "$@"; do
+    IFS='|' read -r k l _ <<<"$item"
+    if [[ $k != - ]] && (( ${#l} > w )); then w=${#l}; fi
+  done
+  printf '%s' "$w"
+}
+
+menu_list() { # style (dim or plain) then items: key|label|text, key "-" is a heading ("-|" a blank line)
+  local style=$1 item k l h w text c=""
+  shift
+  w=$(menu_label_width "$@")
+  if [[ $style == dim ]]; then c=$C_DIM; fi
+  for item in "$@"; do
+    IFS='|' read -r k l h <<<"$item"
+    if [[ $k == - ]]; then
+      if [[ -n $l ]]; then menu_head "$l"; else echo; fi
+    elif [[ -z $h ]]; then
+      printf '   %s%s%s  %s\n' "$C_CYN" "$k" "$C_RST" "$l"
+    else
+      text=$(fit "$h" $((MENU_COLS - 8 - w)))
+      printf '   %s%s%s  %-*s  %s%s%s\n' "$C_CYN" "$k" "$C_RST" "$w" "$l" "$c" "$text" "$C_RST"
+    fi
+  done
+}
 menu_repos() { menu_head "$2"; CMD=$1; cmd_repos; } # command, title
 
 menu_status() { # plain text: what the next command runs on, and whether it is a dry run
@@ -1572,7 +1598,7 @@ menu_status() { # plain text: what the next command runs on, and whether it is a
     done
     on="Sources: all enabled ($n)"
   fi
-  printf '%s  %s  Dry run: %s' "$on" "$SEP" "$( ((DRY_RUN)) && echo on || echo off )"
+  printf '%s  %s  Dry run: %s' "$(fit "$on" $((MENU_COLS - 18)))" "$SEP" "$( ((DRY_RUN)) && echo on || echo off )"
 }
 
 menu_status_line() {
@@ -1582,37 +1608,23 @@ menu_status_line() {
 }
 
 menu_print() { # the full menu, when fzf is not usable or turned off
-  local item k l h rule
+  local rule
   printf -v rule '%*s' 52 ''
   printf '\n  %s%sRepo Manager%s %s%s%s\n' "$C_BLD" "$C_CYN" "$C_RST" "$C_DIM" "$VERSION" "$C_RST"
   printf '  %s%s%s\n' "$C_DIM" "${rule// /$SYM_RULE}" "$C_RST"
   menu_status_line
-  for item in "${MENU_ITEMS[@]}"; do
-    IFS='|' read -r k l h <<<"$item"
-    if [[ $k == - ]]; then menu_head "$l"; else menu_item "$k" "$l" "$h"; fi
-  done
+  menu_list dim "${MENU_ITEMS[@]}"
   echo
 }
 
-menu_hint_row() { # key label key label ...
-  printf ' '
-  while (( $# )); do
-    printf ' %s%s%s %s%s%s ' "$C_CYN" "$1" "$C_RST" "$C_DIM" "$2" "$C_RST"
-    shift 2
-  done
-  echo
-}
-
-menu_hints() { # short enough that the output of the last command stays on screen
-  echo
-  menu_status_line
-  menu_hint_row 1 fetch 2 pull 3 push 4 sync 5 status 6 log 7 report 8 list u update
-  menu_hint_row 9 sources r rescan s select e enable a add d "dry run" Enter menu 0 exit
+menu_flush() { # forget keys pressed while the last command ran, so a stray key cannot start the next one
+  local rest
+  read -rs -n 1000 -t 0.01 rest || true
 }
 
 menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
   local rest
-  read -rs -n 1000 -t 0.01 rest || true # forget keys pressed while the last command ran
+  menu_flush
   read -rs -n 1 -p "  $C_CYN$SYM_PROMPT$C_RST " MENU_KEY || return 1
   read -rs -n 8 -t 0.01 rest || true # rest of a multi-byte key: arrows, accented letters
   if [[ $MENU_KEY == [[:print:]] ]]; then printf '%s' "$MENU_KEY"; fi
@@ -1626,16 +1638,20 @@ fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected op
   (( rc != 2 ))
 }
 
-menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
-  local item k l h input="" keys="" out rc=0
-  for item in "${MENU_ITEMS[@]}"; do
+menu_fzf() { # header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
+  local header=$1 item k l h w input="" keys="" out rc=0
+  shift
+  w=$(menu_label_width "$@")
+  for item in "$@"; do
     IFS='|' read -r k l h <<<"$item"
     if [[ $k == - ]]; then continue; fi
-    printf -v input '%s%s  %-*s  %s\n' "$input" "$k" "$MENU_LW" "$l" "$h"
+    printf -v l '%s  %-*s  %s' "$k" "$w" "$l" "$h"
+    input+="$(fit "$l" $((MENU_COLS - 4)))"$'\n' # fzf's pointer and margin take the rest
     keys+=$k,
   done
+  menu_flush
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle \
-          --header="Repo Manager $VERSION"$'\n'"$(menu_status)" --expect="${keys}q" <<<"${input%$'\n'}") || rc=$?
+          --header="$header" --expect="${keys}q" <<<"${input%$'\n'}") || rc=$?
   case $rc in
     0) ;;
     1|130) MENU_KEY=none; return 0 ;;
@@ -1649,13 +1665,15 @@ menu_fzf() { # full menu in fzf -> MENU_KEY ("none" = cancelled); non-zero if fz
 # The pickers read title, all_hint, names, paths, on, marked and nw (name width) from their caller, and fill chosen.
 menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
   local i input="" bind="" out rc=0 line
+  menu_flush
   for i in "${!names[@]}"; do
-    printf -v input '%s%s\t%-*s %s%s\n' "$input" "$i" "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    printf -v line '%-*s %s%s' "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    input+="$i"$'\t'"$(fit "$line" $((MENU_COLS - 4)))"$'\n'
     if [[ -n ${marked[$i]:-} ]]; then bind+="pos($((i + 1)))+select+"; fi
   done
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --multi --no-preview --cycle \
           --delimiter=$'\t' --with-nth=2.. --bind="load:${bind}pos(1)" --bind=ctrl-a:toggle-all \
-          --header="$title  $SEP  Tab toggles  $SEP  Ctrl-A all  $SEP  Enter confirms  $SEP  Esc cancels" <<<"${input%$'\n'}") || rc=$?
+          --header="$title"$'\n'"Tab toggles  $SEP  Ctrl-A all  $SEP  Enter confirms  $SEP  Esc cancels" <<<"${input%$'\n'}") || rc=$?
   case $rc in
     0) ;;
     1|130) return 1 ;;
@@ -1665,12 +1683,13 @@ menu_pick_fzf() { # 0 = picked, 1 = cancelled, 2 = fzf failed
 }
 
 menu_pick_text() { # 0 = picked, 1 = cancelled
-  local i n reply mark
+  local i n reply mark line
   menu_head "$title"
   for i in "${!names[@]}"; do
     mark=' '
     if [[ -n ${marked[$i]:-} ]]; then mark=x; fi
-    printf '   %s%2s%s  [%s]  %-*s %s%s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    printf -v line '%-*s %s%s' "$nw" "${names[$i]}" "${paths[$i]}" "$([[ ${on[$i]} == true ]] || printf ' (disabled)')"
+    printf '   %s%2s%s  [%s]  %s\n' "$C_CYN" "$((i + 1))" "$C_RST" "$mark" "$(fit "$line" $((MENU_COLS - 12)))"
   done
   printf '\n  %sNumbers separated by spaces, a = $all_hint, empty = keep.%s\n' "$C_DIM" "$C_RST"
   read -r -p "  $C_CYN$SYM_PROMPT$C_RST " reply || return 1
@@ -1763,7 +1782,8 @@ menu_ask() { # prompt [prefilled value] -> REPLY, with line editing and Tab comp
 menu_add_source() {
   local abs name depth
   menu_head "Add source"
-  printf '  %sRelative paths start at %s. Tab completes, empty cancels.%s\n\n' "$C_DIM" "$PWD" "$C_RST"
+  printf '  %s%s%s\n' "$C_DIM" "$(fit "Relative paths start at $PWD" $((MENU_COLS - 2)))" "$C_RST"
+  printf '  %sTab completes, empty cancels.%s\n\n' "$C_DIM" "$C_RST"
   menu_ask '  Directory: ' || return 0
   if [[ -z $REPLY ]]; then return 0; fi
   if ! abs=$(abspath "$REPLY"); then err "directory does not exist: $REPLY"; return 0; fi
@@ -1810,7 +1830,7 @@ menu_pick_one() { # title, then items -> REPLY = the picked item; non-zero if ca
   local i n title=$1
   shift
   if (( $# == 0 )); then note "Nothing to $title."; return 1; fi
-  for ((i = 1; i <= $#; i++)); do printf '   %s%2d%s  %s\n' "$C_CYN" "$i" "$C_RST" "${!i}"; done
+  for ((i = 1; i <= $#; i++)); do printf '   %s%2d%s  %s\n' "$C_CYN" "$i" "$C_RST" "$(fit "${!i}" $((MENU_COLS - 7)))"; done
   menu_ask "  Number to ${title} (empty cancels): " || return 1
   n=$REPLY
   if [[ -z $n ]]; then return 1; fi
@@ -1819,12 +1839,8 @@ menu_pick_one() { # title, then items -> REPLY = the picked item; non-zero if ca
   REPLY=${!n}
 }
 
-menu_set_row() { # key label [value]; w comes from the caller
-  if [[ -n ${3:-} ]]; then printf '   %s%s%s  %-*s  %s\n' "$C_CYN" "$1" "$C_RST" "$w" "$2" "$3"; else printf '   %s%s%s  %s\n' "$C_CYN" "$1" "$C_RST" "$2"; fi
-}
-
 menu_settings() { # every setting, source and exclusion in config.json; changes are saved at once
-  local item k name kind prompt w=0 val line on
+  local item k name kind prompt val line on title="Settings (saved to config.json)"
   local -a vals=() srcs=() excl=() rows=()
   while true; do
     load_config
@@ -1839,33 +1855,25 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       srcs+=("${line%%$'\t'*}")
       on+="${line%%$'\t'*}$([[ $line == *$'\t'true ]] || printf ' (off)'), "
     done
-    rows=("${SETTING_ITEMS[@]}" "a|Add source||" "e|Enable sources||" "x|Remove source||" "n|Add exclusion||" "m|Remove exclusion||")
-    w=0
-    for item in "${rows[@]}"; do
-      IFS='|' read -r k name _ <<<"$item"
-      if (( ${#name} > w )); then w=${#name}; fi
-    done
-    menu_head "Settings (saved to config.json)"
-    for item in "${SETTING_ITEMS[@]}"; do
-      IFS='|' read -r k name _ <<<"$item"
-      val=${vals[k - 1]}
-      menu_set_row "$k" "$name" "${val:-${C_DIM}(none)$C_RST}"
-    done
-    menu_head "Sources"
-    menu_set_row a "Add source"
-    menu_set_row e "Enable sources" "$C_DIM${on%, }$C_RST"
-    menu_set_row x "Remove source"
-    menu_head "Exclusions"
     printf -v val '%s, ' "${excl[@]}"
     val=${val%, }
-    menu_set_row n "Add exclusion"
-    menu_set_row m "Remove exclusion" "$C_DIM${val:-(none)}$C_RST"
-    echo
-    menu_set_row 0 "Back"
-    echo
-    menu_read_key || return 0
+    rows=()
+    for item in "${SETTING_ITEMS[@]}"; do
+      IFS='|' read -r k name _ <<<"$item"
+      rows+=("$k|$name|${vals[k - 1]:-(none)}")
+    done
+    rows+=("-|Sources|" "a|Add source|" "e|Enable sources|${on%, }" "x|Remove source|"
+           "-|Exclusions|" "n|Add exclusion|" "m|Remove exclusion|${val:-(none)}" "-||" "0|Back|")
+    if (( FZF_OK )) && menu_fzf "$title"$'\n'"Esc goes back" "${rows[@]}"; then
+      :
+    else
+      menu_head "$title"
+      menu_list plain "${rows[@]}"
+      echo
+      menu_read_key || return 0
+    fi
     case ${MENU_KEY,,} in
-      0|q|""|$'\e'|$'\x04') return 0 ;;
+      0|q|""|none|$'\e'|$'\x04') return 0 ;;
       [1-9])
         IFS='|' read -r k name kind prompt <<<"${SETTING_ITEMS[MENU_KEY - 1]}"
         val=${vals[k - 1]}
@@ -1888,24 +1896,22 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
   done
 }
 
-interactive_menu() {
-  local full=1
+interactive_menu() { # the full menu after every command: in fzf when usable, otherwise printed
   load_config
   if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
   while true; do
     load_config
-    if (( full && FZF_OK )) && menu_fzf; then
+    if (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(menu_status)" "${MENU_ITEMS[@]}"; then
       :
     else
-      if (( full )); then menu_print; else menu_hints; fi
+      menu_print
       menu_read_key || return 0
     fi
-    full=0
     case ${MENU_KEY,,} in
-      0|q|$'\x04') return 0 ;;
-      "") full=1 ;;
+      0|q|none|$'\x04') return 0 ;; # none: Esc in fzf
+      "") ;; # Enter: show the menu again
       1) menu_repos fetch "Fetch" ;;
       2) menu_repos pull "Pull" ;;
       3) menu_repos push "Push" ;;
@@ -1922,8 +1928,7 @@ interactive_menu() {
       c) menu_settings ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
       u) menu_head "Self-update"; self_update manual ;; # exits after an update, so the new version is started next
-      none) ;;
-      *) printf '  %sUnknown key. Enter opens the menu.%s\n' "$C_YEL" "$C_RST" ;;
+      *) printf '  %sUnknown key.%s\n' "$C_YEL" "$C_RST" ;;
     esac
     EXIT_CODE=0
   done
