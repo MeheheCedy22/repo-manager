@@ -56,10 +56,21 @@ repo-manager                                    # interactive menu
 | `exclude add` / `remove` / `list PATTERN` | skip repos by path, folder name or glob |
 | `config show` / `path` / `set KEY VALUE` | settings; lists such as `pruneDirs` and `hostProviders` (`HOST=PROVIDER`) are separated by spaces |
 | `self-update` | fast-forward the git clone the script runs from (see below) |
+| `completion` | print a bash completion script (see below) |
 
 Common options: `-s SOURCE`, `-p DIR`, `-f FILTER`, `--provider NAME`, `-d DEPTH`, `-j JOBS`, `-n`, `--json`, `-v`, `-q`, `--color WHEN`. Run `repo-manager.sh --help` for the full list.
 
 Exit codes: `0` ok, `1` fatal, `2` finished with per-repo errors, `3` another run holds the lock, `64` usage error, `130`/`143` interrupted.
+
+## Tab completion
+
+Bash completion for commands, subcommands, options, your source names (`-s`, `source remove/enable/disable`), saved exclusions (`exclude remove`), `config set` keys and their `true`/`false` values, and directories. Add one line to `~/.bashrc`:
+
+```sh
+eval "$(repo-manager completion)"
+```
+
+It covers both `repo-manager` and `repo-manager.sh`, and it always matches the installed version, including after a self-update. Pressing Tab only reads `config.json`, so it never changes anything.
 
 ## Interactive menu
 

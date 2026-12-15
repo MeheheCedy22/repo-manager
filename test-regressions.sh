@@ -204,6 +204,33 @@ TMPDIR=./reltmp run status -p other -d 2 >/dev/null 2>&1
 check "relative TMPDIR"               test $? = 0
 check "relative TMPDIR: cleaned up"   test -z "$(find reltmp -mindepth 1)"
 
+# --- bash completion: words typed so far, the last one being completed -> one candidate per line
+comp() {
+  # shellcheck disable=SC2016 # expanded by the inner bash
+  REPO_MANAGER_HOME=$S/compapp bash -c 'source <(bash "$1" completion); shift
+    COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _repo_manager; printf "%s\n" "${COMPREPLY[@]}"' _ "$TOOL" repo-manager "$@"
+}
+mkdir -p "$S/compsrc/alpha" "$S/compsrc/beta" "$S/compdir/sub one"
+REPO_MANAGER_HOME=$S/compapp run source add alpha "$S/compsrc/alpha" >/dev/null 2>&1
+REPO_MANAGER_HOME=$S/compapp run source add beta "$S/compsrc/beta" >/dev/null 2>&1
+REPO_MANAGER_HOME=$S/compapp run exclude add 'old *' >/dev/null 2>&1
+check "completion: commands"          grep -qx completion <<<"$(comp '')"
+check "completion: options"           test "$(comp --co)" = $'--color'
+check "completion: option values"     test "$(comp --color a | sort | tr '\n' ' ')" = 'always auto '
+check "completion: -s source names"   test "$(comp -s '' | tr '\n' ' ')" = 'alpha beta '
+check "completion: subcommands"       grep -qx disable <<<"$(comp -q source '')"
+check "completion: source name"       test "$(comp source disable b)" = beta
+check "completion: config keys"       grep -qx useFzf <<<"$(comp config set '')"
+check "completion: bool values"       test "$(comp config set useFzf t)" = true
+check "completion: exclusion, quoted" test "$(comp exclude remove o)" = 'old\ \*'
+check "completion: directories"       test "$(comp source add x "$S/compdir/s")" = "$S/compdir/sub one"
+check "completion: after -p"          test "$(comp status -p "$S/compdir/s")" = "$S/compdir/sub one"
+REPO_MANAGER_HOME=$S/nocomp run completion >/dev/null
+check "completion: changes nothing"   test ! -e "$S/nocomp"
+for o in $(grep -oE '^ +(-[a-z]\|)?--[a-z-]+\)' "$TOOL" | tr -d ' )' | tr '|' '\n' | sort -u); do # every option parse_args takes
+  check "completion knows $o"         grep -qE -- "(^|[ '])${o}([ ']|\$)" <(run completion)
+done
+
 # --- menu: needs a terminal, which python3 provides here; skipped without it
 # --- report: columns stay aligned when a repository name is longer than the column
 export REPO_MANAGER_HOME=$S/reportapp

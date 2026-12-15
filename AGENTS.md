@@ -23,7 +23,7 @@ repo-manager.sh [options] <command>
   source add NAME PATH [-d N] | remove | list | enable NAME... | disable NAME...
   exclude add|remove|list PATTERN
   config show | path | set KEY VALUE
-  self-update
+  self-update | completion
 options: -s SOURCE  -p DIR  -f FILTER  --provider NAME  -d DEPTH  -j JOBS  -n  --fetch  --json  -v  -q  --color WHEN  --no-color
 ```
 
@@ -78,6 +78,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
+- `completion` prints a bash completion script (`completion_script`) before any setup: no app dir, config or log. It reads `config.json` itself for source names and exclusions. When adding a command, subcommand, option or `config set` key, add it there too (the suite checks that every option `parse_args` takes is listed).
 - Self-update (`self_update`) fast-forwards the clone the script lives in (symlinks followed), only with plain git and the same safety rules as `w_pull`, then exits. Automatic only at menu start (not with `-n`, not when `settings.selfUpdate` is false), never for CLI commands; menu key `u` and the `self-update` command run it on demand. `test-regressions.sh` runs a copy of the script outside any clone so tests never update this checkout.
 - Table columns (repo lines, branch lines, `list`, `source list`, `report`, menu) are exactly as wide as their longest value or header; never add fixed widths. `--help` and every menu screen (main menu, Settings, pickers, fzf headers and lines) stay within 80 columns (`MENU_COLS`): long values are cut with `fit`, which counts characters in the user's locale.
 - Branch names cannot contain spaces (tests that try this fail in git itself, not in the tool).

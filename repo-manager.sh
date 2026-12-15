@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.1.0"
+readonly VERSION="2.2.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -196,6 +196,9 @@ REPOSITORY COMMANDS  (every branch of every discovered repository)
 OTHER COMMANDS
   self-update  fast-forward the git clone this script runs from; also checked
                when the menu starts (config set selfUpdate false turns that off)
+  completion   print a bash completion script for commands, options, source
+               names and settings; add to ~/.bashrc:
+                 eval "\$($PROG completion)"
 
 CONFIGURATION COMMANDS
   source                       directories that are scanned for repositories
@@ -1976,8 +1979,68 @@ parse_args() {
   fi
 }
 
+completion_script() { # bash completion; reads config.json itself, so pressing Tab never creates or changes anything
+  cat <<'EOF'
+_repo_manager_match() { # prefix, then candidates one per line -> COMPREPLY (no word splitting: patterns may hold spaces)
+  local c
+  while IFS= read -r c; do
+    if [[ -n $c && $c == "$1"* ]]; then COMPREPLY+=("$(printf '%q' "$c")"); fi
+  done
+}
+_repo_manager() {
+  local cur=${COMP_WORDS[COMP_CWORD]} prev=${COMP_WORDS[COMP_CWORD-1]} cfg i w
+  local -a pos=()
+  cfg=${REPO_MANAGER_HOME:-$HOME/.repo-manager}/config.json
+  COMPREPLY=()
+  case $prev in
+    -s|--source)
+      if [[ -r $cfg ]]; then _repo_manager_match "$cur" < <(jq -r '(.sources // [])[].name' "$cfg" 2>/dev/null); fi
+      return 0 ;;
+    -p|--path) compopt -o filenames 2>/dev/null; mapfile -t COMPREPLY < <(compgen -d -- "$cur"); return 0 ;;
+    --provider) mapfile -t COMPREPLY < <(compgen -W 'github gitlab bitbucket gitea codeberg azure sourcehut other local none' -- "$cur"); return 0 ;;
+    --color) mapfile -t COMPREPLY < <(compgen -W 'auto always never' -- "$cur"); return 0 ;;
+    -f|--filter|-d|--max-depth|-j|--jobs) return 0 ;; # free values
+  esac
+  if [[ $cur == -* ]]; then
+    mapfile -t COMPREPLY < <(compgen -W '-s --source -p --path -f --filter --provider -d --max-depth -j --jobs
+      -n --dry-run --fetch --json -v --verbose -q --quiet --color --no-color -h --help --version' -- "$cur")
+    return 0
+  fi
+  for ((i = 1; i < COMP_CWORD; i++)); do # the words before this one, without options and their values
+    w=${COMP_WORDS[i]}
+    case $w in
+      -s|--source|-p|--path|-f|--filter|--provider|-d|--max-depth|-j|--jobs|--color) i=$((i + 1)) ;;
+      -*) ;;
+      *) pos+=("$w") ;;
+    esac
+  done
+  case ${#pos[@]}:${pos[0]:-}:${pos[1]:-} in
+    0::) mapfile -t COMPREPLY < <(compgen -W 'fetch pull push sync status log list report source exclude config
+           self-update completion help version' -- "$cur") ;;
+    1:source:) mapfile -t COMPREPLY < <(compgen -W 'add remove list enable disable' -- "$cur") ;;
+    1:exclude:) mapfile -t COMPREPLY < <(compgen -W 'add remove list' -- "$cur") ;;
+    1:config:) mapfile -t COMPREPLY < <(compgen -W 'show path set' -- "$cur") ;;
+    *:source:remove|*:source:rm|*:source:enable|*:source:disable)
+      if [[ -r $cfg ]]; then _repo_manager_match "$cur" < <(jq -r '(.sources // [])[].name' "$cfg" 2>/dev/null); fi ;;
+    3:source:add|2:exclude:add) compopt -o filenames 2>/dev/null; mapfile -t COMPREPLY < <(compgen -d -- "$cur") ;;
+    2:exclude:remove|2:exclude:rm)
+      if [[ -r $cfg ]]; then _repo_manager_match "$cur" < <(jq -r '(.exclusions // [])[]' "$cfg" 2>/dev/null); fi ;;
+    2:config:set) mapfile -t COMPREPLY < <(compgen -W 'maxDepth jobs networkTimeoutSeconds includeNestedRepos sshOptions
+           selfUpdate useFzf pruneDirs hostProviders' -- "$cur") ;;
+    3:config:set)
+      case ${pos[2]} in
+        includeNestedRepos|selfUpdate|useFzf) mapfile -t COMPREPLY < <(compgen -W 'true false' -- "$cur") ;;
+      esac ;;
+  esac
+  return 0
+}
+complete -F _repo_manager repo-manager repo-manager.sh
+EOF
+}
+
 main() {
   parse_args "$@"
+  if [[ $CMD == completion ]]; then completion_script; exit 0; fi # before setup: no app dir, no config, no log
   setup_ui
   require_tools
   ensure_app_dirs
