@@ -56,7 +56,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 
 ```json
 { "version": 2,
-  "settings": { "maxDepth": 4, "jobs": 4, "networkTimeoutSeconds": 120, "includeNestedRepos": false,
+  "settings": { "maxDepth": 4, "jobs": 16, "networkTimeoutSeconds": 120, "includeNestedRepos": false,
                 "sshOptions": "-o BatchMode=yes -o ConnectTimeout=15 ...", "pruneDirs": ["node_modules"],
                 "hostProviders": { "git.example.com": "gitlab" } },
   "sources": [ { "name": "work", "path": "/abs/path", "maxDepth": 2, "enabled": true } ],
@@ -70,6 +70,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Script runs with `set -Eeuo pipefail` and `inherit_errexit`. Use `if` instead of a trailing `[[ ]] && cmd`, use `x=$((x+1))` instead of a bare `((x++))`, and split `local x; x=$(...)`.
 - Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`/`usage_err` exit directly.
 - Workers run with `set +e` and `trap - ERR`; they must never abort the other repos. A missing result file is turned into an error entry by `synth_crash`.
+- Network calls take one of `HOST_SLOTS` (8) per-host slots (`mkdir` in `$TMP/hosts/<host>/`), whatever `--jobs` is: sshd drops connections past its default `MaxStartups` of 10. A dropped connection (`kex_exchange_identification`, `Connection closed by`) is retried once after a random 2-4 s.
 - A host that fails with a resolve or connect error (`is_unreachable`) is not retried, and `git_net` marks it in `$TMP/unreachable/` so later repos on that host in the same run are skipped. Only single-remote repos mark without git naming the host (ssh aliases hide the real name).
 - `export LC_ALL=C` is set after UI setup so git messages can be pattern-matched in `classify_git_error`. Add new patterns there rather than parsing raw git output elsewhere.
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.

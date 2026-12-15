@@ -241,6 +241,30 @@ check "unreachable: one attempt"      test "$(sort -u "$S/down-calls" | wc -l)" 
 check "unreachable: first says why"   test "$(grep -c '^    fetch failed: cannot connect to remote' <<<"$out")" = 1
 check "unreachable: others skipped"   test "$(grep -c '^    fetch failed: down.example was unreachable earlier' <<<"$out")" = 2
 
+# --- at most 8 network calls run against one host at once, whatever --jobs says
+export REPO_MANAGER_HOME=$S/slotapp
+mkdir -p "$S/slot-live"
+printf '#!/bin/sh\n: >"%s/$$"\nls "%s" | wc -l >>"%s"\nsleep 0.5\nrm -f "%s/$$"\necho "git@busy.example: Permission denied (publickey)." >&2\nexit 255\n' \
+  "$S/slot-live" "$S/slot-live" "$S/slot-max" "$S/slot-live" >"$S/slot-ssh"
+chmod +x "$S/slot-ssh"
+for n in $(seq 1 20); do
+  git init -q "$S/slot/r$n"
+  git -C "$S/slot/r$n" remote add origin "git@busy.example:x/r$n.git"
+done
+GIT_SSH_COMMAND=$S/slot-ssh run fetch -p "$S/slot" -j 32 >/dev/null 2>&1
+check "slots: every repo was tried"   test "$(wc -l <"$S/slot-max")" -ge 20
+check "slots: at most 8 per host"     test "$(sort -n "$S/slot-max" | tail -1)" -le 8
+
+# --- a connection the server drops (busy sshd) is retried once and reported clearly
+export REPO_MANAGER_HOME=$S/busyapp
+printf '#!/bin/sh\necho x >>"%s"\necho "kex_exchange_identification: Connection closed by remote host" >&2\nexit 255\n' "$S/busy-calls" >"$S/busy-ssh"
+chmod +x "$S/busy-ssh"
+git init -q "$S/busy/r"
+git -C "$S/busy/r" remote add origin "git@busy2.example:x/r.git"
+out=$(GIT_SSH_COMMAND=$S/busy-ssh run fetch -p "$S/busy" 2>/dev/null)
+check "busy: retried once"            test "$(wc -l <"$S/busy-calls")" -ge 2
+check "busy: clear message"           grep -q 'remote closed the connection' <<<"$out"
+
 # --- list, source list and branch lines: each column is as wide as its longest value
 git init -q "$S/rep2/x"
 run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1

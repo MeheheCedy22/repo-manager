@@ -10,7 +10,7 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - Repos with uncommitted changes to tracked files, or with a merge, rebase, cherry-pick, revert or bisect in progress, are skipped and reported. Untracked files do not block a pull.
 - Branches that are not checked out are fast-forwarded without touching any working tree.
 - Push only sends a branch to its existing upstream. It never forces, pushes tags or creates remote branches.
-- Network calls never prompt (ssh `BatchMode`, `GIT_TERMINAL_PROMPT=0`) and are wrapped in a timeout. A host that cannot be reached is tried once per run; the other repos on it are skipped with an error instead of each waiting for their own timeout.
+- Network calls never prompt (ssh `BatchMode`, `GIT_TERMINAL_PROMPT=0`) and are wrapped in a timeout. Repositories run in parallel (16 jobs by default, `-j` or `config set jobs` to change), with at most 8 network calls to the same host at once so the server does not drop connections. A host that cannot be reached is tried once per run; the other repos on it are skipped with an error instead of each waiting for their own timeout.
 - `-n` / `--dry-run` makes no network calls and changes nothing.
 - A lock stops two runs from overlapping.
 

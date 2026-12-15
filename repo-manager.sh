@@ -42,7 +42,8 @@ readonly MAIN_PID=$$
 
 # ------------------------------------------------------------------ defaults
 readonly DEF_DEPTH=4
-readonly DEF_JOBS=4
+readonly DEF_JOBS=16 # local work scales with jobs; network calls are also capped per host by HOST_SLOTS
+readonly HOST_SLOTS=8 # network git calls at once per host: below sshd's default MaxStartups (10), which drops the rest
 readonly DEF_TIMEOUT=120
 readonly DEF_SSH_OPTS='-o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3'
 readonly DEF_PRUNE='["node_modules",".cache",".venv","venv",".tox","__pycache__",".gradle",".npm",".cargo"]'
@@ -633,11 +634,26 @@ parse_remote_url() { # url -> sets W_HOST W_PROTO W_PROVIDER
 NET_OUT="" NET_RC=0
 git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
   local -a pre=() sshenv=()
-  local base mark=$TMP/unreachable/${W_HOST//\//_}
+  local base mark=$TMP/unreachable/${W_HOST//\//_} slots=$TMP/hosts/${W_HOST//\//_} slot="" k
   # a host that could not be reached earlier in this run is not tried again, so a down host costs one timeout
   if [[ -n $W_HOST && -e $mark ]]; then
     NET_OUT="skipped: $W_HOST was unreachable earlier in this run" NET_RC=1
     return 0
+  fi
+  # take one of HOST_SLOTS slots for this host (mkdir is atomic); holders always release, git_net is bounded by timeout
+  if [[ -n $W_HOST && $W_HOST != local ]]; then
+    mkdir -p "$slots" 2>/dev/null
+    while [[ -z $slot && -d $slots ]]; do
+      for ((k = 0; k < HOST_SLOTS; k++)); do
+        if mkdir "$slots/$k" 2>/dev/null; then slot=$slots/$k; break; fi
+      done
+      if [[ -z $slot ]]; then sleep 0.2; fi
+    done
+    if [[ -e $mark ]]; then # marked while this repo waited for a slot
+      rmdir "$slot" 2>/dev/null
+      NET_OUT="skipped: $W_HOST was unreachable earlier in this run" NET_RC=1
+      return 0
+    fi
   fi
   if [[ -n $TIMEOUT_BIN ]]; then pre=("$TIMEOUT_BIN" -k 5 "$NET_TIMEOUT"); fi
   if [[ -z ${GIT_SSH_COMMAND:-} && -z ${GIT_SSH:-} && -n $SSH_OPTS ]]; then
@@ -647,6 +663,7 @@ git_net() { # git args...  (runs in $W_PATH, never prompts, bounded by timeout)
   fi
   NET_OUT=$("${pre[@]}" "${sshenv[@]}" git -C "$W_PATH" "$@" 2>&1)
   NET_RC=$?
+  if [[ -n $slot ]]; then rmdir "$slot" 2>/dev/null; fi
   # with one remote the failure is that host's; with more, only if git names it (an ssh alias hides the real name)
   if (( NET_RC )) && [[ -n $W_HOST ]] && is_unreachable "$NET_OUT" &&
      { (( ${#W_REMOTES[@]} == 1 )) || [[ ${NET_OUT,,} == *"$W_HOST"* ]]; }; then
@@ -664,7 +681,7 @@ is_transient() { # rc output
   local o=$2
   if (( $1 == 124 || $1 == 137 )); then return 0; fi
   if is_unreachable "$o"; then return 1; fi
-  [[ $o == *"timed out"* || $o == *"Connection reset"* ||
+  [[ $o == *"timed out"* || $o == *"kex_exchange_identification"* || $o == *"Connection closed by"* || $o == *"Connection reset"* ||
      $o == *"early EOF"* || $o == *"RPC failed"* || $o == *"Temporary failure"* ||
      $o == *"hung up unexpectedly"* ]]
 }
@@ -683,6 +700,8 @@ classify_git_error() { # rc output -> short human reason
       printf 'cannot resolve remote host (offline?)' ;;
     *"Connection timed out"*|*"Connection refused"*|*"Network is unreachable"*|*"No route to host"*|*"Operation timed out"*)
       printf 'cannot connect to remote' ;;
+    *"kex_exchange_identification"*|*"Connection closed by"*)
+      printf 'remote closed the connection (server busy? try fewer --jobs)' ;;
     *"terminal prompts disabled"*|*"could not read Username"*|*"Authentication failed"*)
       printf 'HTTPS authentication required (use an SSH remote or a credential helper)' ;;
     *"protected branch"*|*"pre-receive hook declined"*|*"GH006"*|*"remote rejected"*)
@@ -835,7 +854,7 @@ w_fetch() {
     git_net fetch --all --prune --recurse-submodules=no --quiet
     if (( NET_RC == 0 )); then break; fi
     if ! is_transient "$NET_RC" "$NET_OUT"; then break; fi
-    sleep 2
+    sleep $((2 + RANDOM % 3)) # spread retries so throttled repos do not all come back at once
   done
   if (( NET_RC == 0 )); then
     W_FETCHED=true
