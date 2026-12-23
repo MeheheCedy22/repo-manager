@@ -4,7 +4,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.5.2). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
+- `repo-manager.sh` - the whole tool (single file, v2.5.3). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
@@ -52,6 +52,7 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 - **Events** are the single source of truth: `level<TAB>branch<TAB>action<TAB>message`, with levels `info out plan act warn error`. Human output and JSON are both derived from them. Repo status = error > warn > changed > ok.
 - **Branch snapshot** comes from one `git for-each-ref` using `\x1f` as the field separator (branch names cannot contain control characters). Ahead/behind is parsed from `%(upstream:track,nobracket)`.
 - **Discovery**: `find ... -name .git -print0 -prune` with `-maxdepth depth+1`, prune list from config, then two passes: collect all roots, then drop nested repos, duplicates, linked worktrees (`.git` file whose gitdir matches `/worktrees/<name>`) and exclusions.
+- **Report** (`cmd_report`) reads only `state.json` and shows the repos inside the selected roots (`resolve_roots`: enabled sources, `-s` or `-p`), matched by path and depth, not by the saved source name; with no sources configured it shows everything.
 - **State** is keyed by absolute repo path; entries for repos that no longer exist are pruned on write.
 
 ## Config (`config.json`, version 2)

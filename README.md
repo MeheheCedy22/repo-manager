@@ -64,7 +64,7 @@ A sync fast-forwards what is behind, pushes what is ahead, and explains everythi
 | `status` | uncommitted changes and ahead/behind/diverged/gone per branch, no network |
 | `log` | last commit per repository |
 | `list` | discovered repositories |
-| `report` | last known state from `state.json`, no git calls |
+| `report` | last known state of the selected repos from `state.json`, no git calls |
 | `source add NAME PATH [-d N]` / `remove` / `list` / `enable NAME...` / `disable NAME...` | directories to scan; disabled ones are skipped unless picked with `-s` |
 | `exclude add` / `remove` / `list PATTERN` | skip repos by path, folder name or glob |
 | `config show` / `path` / `set KEY VALUE` | settings; lists such as `pruneDirs` and `hostProviders` (`HOST=PROVIDER`) are separated by spaces |

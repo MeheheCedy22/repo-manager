@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.5.2"
+readonly VERSION="2.5.3"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1322,21 +1322,39 @@ cmd_list() {
   note "${#REPO_PATH[@]} repositories (excluded by config: $EXCLUDED_COUNT)"
 }
 
+in_roots() { # absolute repo path: it lies in one of ROOTS, within that root's depth
+  local entry root depth rel
+  for entry in "${ROOTS[@]}"; do
+    IFS=$'\t' read -r _ root depth <<<"$entry"
+    if [[ $1 == "$root" ]]; then return 0; fi
+    if [[ $1 != "${root%/}"/* ]]; then continue; fi
+    rel=${1#"${root%/}"/}
+    rel=${rel//[!\/]/}
+    if (( ${#rel} < depth )); then return 0; fi
+  done
+  return 1
+}
+
 cmd_report() {
-  local path src name lf nb st
+  local path name lf nb st i root depth all=0
   local -a keep=()
   load_config
   state_ensure
-  while IFS=$'\t' read -r path src name; do
-    if (( ${#FILTER_SOURCES[@]} )); then
-      local ok=0 s
-      for s in "${FILTER_SOURCES[@]}"; do if [[ $s == "$src" ]]; then ok=1; fi; done
-      if (( ! ok )); then continue; fi
-    fi
+  if (( ${#SRC_LINES[@]} + ${#FILTER_SOURCES[@]} + ${#PATHS[@]} == 0 )); then
+    all=1 # no sources to select from: the state comes from --path runs
+  else
+    resolve_roots || true # it says what is wrong; report still exits 0, as it always has
+    for i in "${!ROOTS[@]}"; do # state.json holds physical paths; a missing directory keeps its last state
+      IFS=$'\t' read -r name root depth <<<"${ROOTS[i]}"
+      ROOTS[i]="$name"$'\t'"$(fullpath "$root")"$'\t'"$depth"
+    done
+  fi
+  while IFS=$'\t' read -r path name; do
+    if (( ! all )) && ! in_roots "$path"; then continue; fi
     if ! matches_filter "$name"; then continue; fi
     if is_excluded "$path"; then continue; fi
     keep+=("$path")
-  done < <(jq -r '.repositories | to_entries[] | [.key, (.value.source // "-"), (.value.name // "-")] | @tsv' "$STATE_FILE")
+  done < <(jq -r '.repositories | to_entries[] | [.key, (.value.name // "-")] | @tsv' "$STATE_FILE")
 
   if (( JSON )); then
     local arr
@@ -1344,7 +1362,7 @@ cmd_report() {
     jq --argjson keep "$arr" '{lastUpdated, repositories: (.repositories | with_entries(select(.key as $k | $keep | index($k))))}' "$STATE_FILE"
     return 0
   fi
-  if (( ${#keep[@]} == 0 )); then note "No state recorded yet. Run '$PROG fetch' first."; return 0; fi
+  if (( ${#keep[@]} == 0 )); then note "No state recorded yet for the selected repositories. Run '$PROG fetch' first."; return 0; fi
   local arr
   arr=$(printf '%s\n' "${keep[@]}" | jq -R . | jq -s .)
   local line ws=5 w=10 wl=12 # header widths: STATE REPOSITORY "LAST FETCHED"

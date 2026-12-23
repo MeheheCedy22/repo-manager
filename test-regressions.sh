@@ -317,6 +317,25 @@ check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
 check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
 check "report: under its header"      test "$cols" = "$header"
 
+# --- report: only the selected sources (enabled, -s or -p), within their depth
+export REPO_MANAGER_HOME=$S/repselapp
+for n in a b c; do
+  git init -q "$S/repsel/$n/r$n"
+  run source add "$n" "$S/repsel/$n" >/dev/null 2>&1
+done
+git init -q "$S/repsel/a/x/deep"
+run fetch >/dev/null 2>&1
+run source disable b >/dev/null 2>&1
+reported() { run report --json "$@" 2>/dev/null | jq -r '[.repositories[].name] | sort | join(" ")'; }
+check "report: enabled sources only"  test "$(reported)" = "ra rc x/deep"
+check "report: -s, even disabled"     test "$(reported -s b)" = rb
+check "report: -p"                    test "$(reported -p "$S/repsel/c")" = rc
+check "report: -d"                    test "$(reported -s a -d 1)" = ra
+check "report: table filtered too"    test "$(run report -s b 2>/dev/null | tail -n +2 | wc -l)" = 1
+check "report: unknown source, exit 0" test "$(reported -s nosuch; run report -s nosuch >/dev/null 2>&1; echo $?)" = $'\n0'
+echo '{"version":2,"sources":[]}' >"$REPO_MANAGER_HOME/config.json"
+check "report: no sources, all state" test "$(reported)" = "ra rb rc x/deep"
+
 # --- source enable/disable take several names, and change nothing if one is unknown
 export REPO_MANAGER_HOME=$S/multiapp
 for n in a b c; do mkdir -p "$S/multi/$n"; run source add "$n" "$S/multi/$n" >/dev/null 2>&1; done
