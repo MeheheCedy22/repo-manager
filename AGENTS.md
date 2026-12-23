@@ -4,7 +4,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.5.3). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
+- `repo-manager.sh` - the whole tool (single file, v2.6.0). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.

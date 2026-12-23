@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.5.3"
+readonly VERSION="2.6.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1706,15 +1706,17 @@ fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected op
   (( rc != 2 ))
 }
 
-menu_fzf() { # header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
-  local header=$1 item k l h w input="" keys="" out rc=0
-  shift
+menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
+  local c=$1 header=$2 item k l h w input="" keys="" out rc=0
+  shift 2
   w=$(menu_label_width "$@")
   for item in "$@"; do
     IFS='|' read -r k l h <<<"$item"
     if [[ $k == - ]]; then continue; fi
     printf -v l '%s  %-*s  %s' "$k" "$w" "$l" "$h"
-    input+="$(fit "$l" $((MENU_COLS - 4)))"$'\n' # fzf's pointer and margin take the rest
+    l=$(fit "$l" $((MENU_COLS - 4))) # fzf's pointer and margin take the rest
+    if [[ -n $c ]]; then l=${l:0:3}$c${l:3:w}$C_RST${l:3+w}; fi # after the cut, which counts characters
+    input+=$l$'\n'
     keys+=$k,
   done
   menu_flush
@@ -1973,7 +1975,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
     done
     rows+=("-|Sources|" "a|Add source|" "e|Enable sources|${on%, }" "x|Remove source|"
            "-|Exclusions|" "n|Add exclusion|" "m|Remove exclusion|${val:-(none)}" "-||" "0|Back|")
-    if (( FZF_OK )) && menu_fzf "$title"$'\n'"Esc goes back" "${rows[@]}"; then
+    if (( FZF_OK )) && menu_fzf "$C_BLD$C_CYN" "$title"$'\n'"Esc goes back" "${rows[@]}"; then
       :
     else
       menu_head "$title"
@@ -2375,7 +2377,7 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
     load_config
     if (( FZF_OK )) && [[ $FZF_LAYOUT == split ]]; then
       if ! menu_split; then continue; fi # fzf failed: FZF_OK is 0 now, so the printed menu follows
-    elif (( FZF_OK )) && menu_fzf "Repo Manager $VERSION"$'\n'"$(dry_colored "$(menu_status)")" "${MENU_ITEMS[@]}"; then
+    elif (( FZF_OK )) && menu_fzf "" "Repo Manager $VERSION"$'\n'"$(dry_colored "$(menu_status)")" "${MENU_ITEMS[@]}"; then
       :
     else
       menu_print

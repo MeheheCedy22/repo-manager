@@ -779,6 +779,10 @@ EOF
     out=$(fzf_menu c '@Settings' 2 '\x15' '9\r' '@Settings' '\x1b' '@Repo Manager' 0)
     check "fzf: settings in fzf"         test "$(jq .settings.jobs "$REPO_MANAGER_HOME/config.json")" = 9
     check "fzf: settings, no printed list" test "$(items "$out")" = 0
+    MENU_OPTS=(--color always)
+    out=$(fzf_menu c '@Settings' '\x1b' '@Repo Manager' 0)
+    MENU_OPTS=()
+    check "fzf: setting names are colored" grep -qE $'\x1b\\[[0-9;]*36[0-9;]*m(\x1b\\[[0-9;]*m)*networkTimeoutSeconds' <<<"$out"
     run config set jobs 16 >/dev/null 2>&1
     before=$(cksum <"$REPO_MANAGER_HOME/config.json")
     out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' '@Repo Manager' 8 '@Repo Manager' 0)
