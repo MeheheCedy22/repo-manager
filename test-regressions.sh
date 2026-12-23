@@ -3,7 +3,7 @@
 # so ~/.repo-manager, ~/.gitconfig and your repositories are never touched.
 set -u
 S=$(mktemp -d) || exit 1
-trap 'rm -rf -- "$S"' EXIT
+trap 'kill $(jobs -p) 2>/dev/null; rm -rf -- "$S"' EXIT
 S=$(cd -- "$S" && pwd -P) || exit 1 # the tool logs physical paths
 # a copy outside any git clone: the real one would self-update this checkout from its remote when the menu starts
 cp -- "$(cd -- "$(dirname -- "$0")" && pwd)/repo-manager.sh" "$S/repo-manager.sh" || exit 1
@@ -60,149 +60,12 @@ behind_branch() { # repo name: a branch tracking origin/main, 1 commit behind it
   git -C "$1" update-ref "refs/heads/$2" refs/heads/main
 }
 
-# --- a branch held by a bisect is skipped and reported, not moved
-repo bisect
-c=$S/bisect/r
-git -C "$c" bisect start HEAD HEAD~2 >/dev/null 2>&1
-before=$(ref "$c" main)
-out=$(run pull -n -p "$S/bisect" -d 1 2>&1)
-check "bisect: dry run says skipped"  grep -q 'skipped, rebase or bisect' <<<"$out"
-out=$(run pull -p "$S/bisect" -d 1 2>&1)
-check "bisect: exit 0"                test $? = 0
-check "bisect: reported as skipped"   grep -q 'skipped, rebase or bisect' <<<"$out"
-check "bisect: branch not moved"      test "$before" = "$(ref "$c" main)"
-
-# --- same for a rebase; other branches are still fast-forwarded
-repo rebase
-c=$S/rebase/r
-behind_branch "$c" other
-conflict_rebase "$c"
-before=$(ref "$c" main)
-out=$(run pull -p "$S/rebase" -d 1 2>&1)
-check "rebase: exit 0"                test $? = 0
-check "rebase: reported as skipped"   grep -q 'skipped, rebase or bisect' <<<"$out"
-check "rebase: branch not moved"      test "$before" = "$(ref "$c" main)"
-check "rebase: rebase still running"  rebasing "$c"
-check "rebase: other branch updated"  test "$(ref "$c" other)" = "$(git -C "$c" rev-parse refs/remotes/origin/main)"
-
-# --- the same when the rebase runs in a linked worktree outside the scanned directory
-repo linked
-c=$S/linked/r
-behind_branch "$c" feature
-git -C "$c" worktree add -q "$S/linked-wt" feature
-conflict_rebase "$S/linked-wt"
-before=$(ref "$c" feature)
-out=$(run pull -p "$S/linked" -d 1 2>&1)
-check "linked: reported as skipped"   grep -q 'feature .*skipped, rebase or bisect' <<<"$out"
-check "linked: branch not moved"      test "$before" = "$(ref "$c" feature)"
-check "linked: main fast-forwarded"   test "$(ref "$c" main)" = "$(git -C "$c" rev-parse refs/remotes/origin/main)"
-
-# --- a dry run neither writes nor deletes logs, a real run still logs
-repo dry
-logs=$S/home/logs
-mv "$logs" "$S/logs-before"
-mkdir "$logs"
-for i in 1 2 3 4 5 6 7; do : >"$logs/repoman-2000-01-0$i.log"; done
-run sync -n -p "$S/dry" -d 1 >/dev/null 2>&1
-check "dry run: logs unchanged"       test "$(find "$logs" -type f | wc -l)" = 7
-run pull -p "$S/dry" -d 1 >/dev/null 2>&1
-check "real run: writes a log"        test -s "$logs/repoman-$(date +%F).log"
-check "real run: rotation still runs" test "$(find "$logs" -type f | wc -l)" -le 6
-
-# --- log lines keep their columns, with and without a branch
-git init -q "$S/badlog/r"
-git -C "$S/badlog/r" remote add origin "$S/does-not-exist.git"
-git -C "$S/badlog/r" commit -q --allow-empty -m x
-run fetch -p "$S/badlog" -d 1 >/dev/null 2>&1
-check "log: repo-level line"          logged "$S/badlog/r fetch: fetch failed:"
-run pull -p "$S/bisect" -d 1 >/dev/null 2>&1
-check "log: branch-level line"        logged "$S/bisect/r [main] pull: skipped,"
-
-# --- config set keeps its value whole; everything else still parses as options
+# saved settings as text, and any part of the config as compact JSON
 cfg() { jq -r ".settings.$1" "$REPO_MANAGER_HOME/config.json"; }
-run config set sshOptions "-o BatchMode=yes" >/dev/null 2>&1
-check "config: value starting with -" test "$(cfg sshOptions)" = "-o BatchMode=yes"
-run config set sshOptions -- "-o ConnectTimeout=5" >/dev/null 2>&1
-check "config: value after --"        test "$(cfg sshOptions)" = "-o ConnectTimeout=5"
-run config set sshOptions --long=1 >/dev/null 2>&1
-check "config: --x=y value stays whole" test "$(cfg sshOptions)" = "--long=1"
-run config set jobs 8 -q >/dev/null 2>&1
-check "config: option after the value" test "$(cfg jobs)" = 8
-run sync --bogus >/dev/null 2>&1
-check "args: unknown option is rejected" test $? = 64
-run status --path="$S/dry" -d 1 >/dev/null 2>&1
-check "args: --opt=value form works"  test $? = 0
-
-# --- relative paths become full paths everywhere
-export REPO_MANAGER_HOME=$S/relapp
-W=$S/rel/work
-mkdir -p "$W/code/sub" "$S/rel/other/code" "$S/rel/other/dashdir"
+cfgc() { jq -c "$1" "$REPO_MANAGER_HOME/config.json"; }
 enabled_list() { jq -r '[.sources[] | select(.enabled != false) | .name] | join(" ")' "$REPO_MANAGER_HOME/config.json"; }
 src() { jq -r --arg n "$1" '.sources[] | select(.name == $n) | .path' "$REPO_MANAGER_HOME/config.json"; }
 excluded() { jq -e --arg p "$1" '.exclusions | index($p) != null' "$REPO_MANAGER_HOME/config.json" >/dev/null; }
-cd "$W" || exit 1
-run source add bare code >/dev/null 2>&1
-check "source: bare relative path"    test "$(src bare)" = "$W/code"
-run source add dot ./code/sub >/dev/null 2>&1
-check "source: ./ path"               test "$(src dot)" = "$W/code/sub"
-run source add up ../other/code/ >/dev/null 2>&1
-check "source: ../ and trailing /"    test "$(src up)" = "$S/rel/other/code"
-run source add here . >/dev/null 2>&1
-check "source: current directory"     test "$(src here)" = "$W"
-# shellcheck disable=SC2088  # the tool must expand a literal "~" itself
-run source add tilde "~/rel/other" >/dev/null 2>&1
-check "source: ~ path"                test "$(src tilde)" = "$S/rel/other"
-CDPATH=$S/rel/other run source add cdpath code >/dev/null 2>&1
-check "source: CDPATH is ignored"     test "$(src cdpath)" = "$W/code"
-run source add nope ./does-not-exist >/dev/null 2>&1
-check "source: missing dir is refused" test $? = 1
-check "source: nothing saved for it"  test -z "$(src nope)"
-git init -q "$S/rel/other/code/repo"
-run list -p ../other -d 2 2>/dev/null | grep -qF "$S/rel/other/code/repo"
-check "-p: relative path"             test $? = 0
-
-run exclude add ./gone/repo >/dev/null 2>&1
-check "exclude: path not there yet"   excluded "$W/gone/repo"
-run exclude add ../gone2/./x/../y >/dev/null 2>&1
-check "exclude: . and .. resolved"    excluded "$S/rel/gone2/y"
-run exclude add './gl*b/x' >/dev/null 2>&1
-check "exclude: relative glob"        excluded "$W/gl*b/x"
-run exclude add code >/dev/null 2>&1
-check "exclude: existing dir"         excluded "$W/code"
-run exclude add somename >/dev/null 2>&1
-check "exclude: repo name stays"      excluded somename
-run exclude add '*/vendor' >/dev/null 2>&1
-check "exclude: leading glob stays"   excluded '*/vendor'
-run exclude remove ./gone/repo >/dev/null 2>&1
-if excluded "$W/gone/repo"; then r=1; else r=0; fi
-check "exclude: remove by relative path" test "$r" = 0
-git init -q "$W/gone2"
-run exclude add ./gone2 >/dev/null 2>&1
-run list -p . -d 1 2>/dev/null | grep -qF "$W/gone2"
-check "exclude: relative path matches" test $? = 1
-
-export REPO_MANAGER_HOME=$S/handapp
-mkdir "$REPO_MANAGER_HOME"
-git init -q "$S/handrepos/r"
-git init -q "$S/handrepos/hidden"
-jq -n '{version: 2, settings: {}, sources: [{name: "rel", path: "../handrepos", enabled: true}, {name: "til", path: "~/rel/other", enabled: true}], exclusions: ["../handrepos/hidden"]}' >"$REPO_MANAGER_HOME/config.json"
-out=$(cd "$REPO_MANAGER_HOME" && run source list 2>&1)
-check "config: relative shown in full" grep -qF "$S/handrepos" <<<"$out"
-check "config: ~ path not missing"    test "$(grep -c missing <<<"$out")" = 0
-out=$(cd "$REPO_MANAGER_HOME" && run list -s rel 2>/dev/null)
-check "config: relative is from the current dir" grep -qF "$S/handrepos/r" <<<"$out"
-check "config: relative exclusion"    test "$(grep -c hidden <<<"$out")" = 0
-out=$(cd / && run source list 2>&1)
-check "config: elsewhere it is missing" grep -q 'rel .*missing' <<<"$out"
-
-cd "$S/rel" || exit 1
-check "relative REPO_MANAGER_HOME"    test "$(REPO_MANAGER_HOME=./relhome run config path)" = "$S/rel/relhome/config.json"
-ln -s "$S/rel/relhome" "$S/rel/linkhome"
-check "absolute REPO_MANAGER_HOME is kept as is" test "$(REPO_MANAGER_HOME=$S/rel/linkhome run config path)" = "$S/rel/linkhome/config.json"
-mkdir reltmp
-TMPDIR=./reltmp run status -p other -d 2 >/dev/null 2>&1
-check "relative TMPDIR"               test $? = 0
-check "relative TMPDIR: cleaned up"   test -z "$(find reltmp -mindepth 1)"
 
 # --- bash completion: words typed so far, the last one being completed -> one candidate per line
 comp() {
@@ -210,249 +73,25 @@ comp() {
   REPO_MANAGER_HOME=$S/compapp bash -c 'source <(bash "$1" completion); shift
     COMP_WORDS=("$@"); COMP_CWORD=$(($# - 1)); _repo_manager; printf "%s\n" "${COMPREPLY[@]}"' _ "$TOOL" repo-manager "$@"
 }
-mkdir -p "$S/compsrc/alpha" "$S/compsrc/beta" "$S/compdir/sub one"
-REPO_MANAGER_HOME=$S/compapp run source add alpha "$S/compsrc/alpha" >/dev/null 2>&1
-REPO_MANAGER_HOME=$S/compapp run source add beta "$S/compsrc/beta" >/dev/null 2>&1
-REPO_MANAGER_HOME=$S/compapp run exclude add 'old *' >/dev/null 2>&1
-check "completion: commands"          grep -qx completion <<<"$(comp '')"
-check "completion: options"           test "$(comp --co)" = $'--color'
-check "completion: option values"     test "$(comp --color a | sort | tr '\n' ' ')" = 'always auto '
-check "completion: -s source names"   test "$(comp -s '' | tr '\n' ' ')" = 'alpha beta '
-check "completion: subcommands"       grep -qx disable <<<"$(comp -q source '')"
-check "completion: source name"       test "$(comp source disable b)" = beta
-check "completion: config keys"       grep -qx useFzf <<<"$(comp config set '')"
-check "completion: bool values"       test "$(comp config set useFzf t)" = true
-check "completion: exclusion, quoted" test "$(comp exclude remove o)" = 'old\ \*'
-check "completion: directories"       test "$(comp source add x "$S/compdir/s")" = "$S/compdir/sub one"
-check "completion: after -p"          test "$(comp status -p "$S/compdir/s")" = "$S/compdir/sub one"
-REPO_MANAGER_HOME=$S/nocomp run completion >/dev/null
-check "completion: changes nothing"   test ! -e "$S/nocomp"
-for o in $(grep -oE '^ +(-[a-z]\|)?--[a-z-]+\)' "$TOOL" | tr -d ' )' | tr '|' '\n' | sort -u); do # every option parse_args takes
-  check "completion knows $o"         grep -qE -- "(^|[ '])${o}([ ']|\$)" <(run completion)
-done
-
-# --- split fzf layout: the helper that fzf runs for each key and for the preview, checked without fzf
-export REPO_MANAGER_HOME=$S/splitapp
-git init -q "$S/splitsrc/r1"
-run source add sp "$S/splitsrc" >/dev/null 2>&1
-SD=$S/splitdir
-mkdir -p "$SD"
 sp() { timeout 30 bash "$TOOL" -- __split "$@"; }
-check "split: hint before any command" grep -qF 'output of each command appears here' <(sp follow "$SD" 5)
-check "split: typing keys leave fzf"  test "$(sp key "$SD" s)" = accept
-# no terminal here (setsid), so the width comes from FZF_COLUMNS
-check "split: resize keeps the menu"  test "$(FZF_COLUMNS=120 setsid -w bash "$TOOL" -- __split size 34 </dev/null)" = 'change-preview-window(right,86,follow,wrap)'
-check "split: preview keeps a third"  test "$(FZF_COLUMNS=60 setsid -w bash "$TOOL" -- __split size 50 </dev/null)" = 'change-preview-window(right,20,follow,wrap)'
-check "split: a command starts"       test "$(sp key "$SD" 5)" = refresh-preview
-out=$(sp follow "$SD" 5)
-check "split: followed to the end"    grep -qF '(finished, exit code 0)' <<<"$out"
-check "split: command output shown"   grep -qF 'sp/r1' <<<"$out"
-git -C "$S/splitsrc/r1" remote add origin ssh://example.invalid/x.git
-GIT_SSH_COMMAND='sleep 2 #' sp key "$SD" 1 >/dev/null
-check "split: busy, second waits"     test "$(sp key "$SD" 5)" = refresh-preview
-check "split: busy, first kept"       grep -qF Fetch <(head -n 1 "$SD/out")
-out=$(sp follow "$SD" 1)
-check "split: busy note shown"        grep -qF '(Status waits: Fetch is still running)' <<<"$out"
-check "split: first one finished"     grep -qF '(finished, exit code' <<<"$out"
-# command queue (settings.commandQueue): the helper queues keys while a command runs; a runner starts them in order
-QD=$S/queuedir
-mkdir -p "$QD"
-printf 'Repo Manager\nSources' >"$QD/head"
-echo 1 >"$QD/qdelay"
-out=$(GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1)
-check "queue: idle key starts at once"  grep -qF 'refresh-preview+' <<<"$out"
-check "queue: running shown"           grep -qE 'Fetch +running' <<<"$out"
-out=$(sp key "$QD" 5)
-check "queue: busy key is queued"      grep -qE 'Status +undo 1s' <<<"$out"
-check "queue: notice says so"          grep -qF 'Status queued (1 waiting)' <<<"$out"
-sp key "$QD" 8 >/dev/null
-sp key "$QD" 9 >/dev/null
-check "queue: three waiting"           test "$(find "$QD/q" -name "0*" | wc -l)" = 3
-out=$(sp queue "$QD" last)
-check "queue: Backspace drops the last" grep -qF 'Show sources taken off the queue' <<<"$out"
-out=$(sp queue "$QD" first)
-check "queue: Delete drops the first"  grep -qF 'Status taken off the queue' <<<"$out"
-check "queue: List still waits"        grep -qE 'List +(undo|queued)' <<<"$out"
-for _ in $(seq 60); do if [[ ! -e $QD/runner && -e $QD/rc ]]; then break; fi; sleep 0.25; done
-check "queue: next ran after the first" grep -qF 'List  (repo-manager.sh list)' "$QD/out"
-check "queue: runner reported the end" grep -qF 'List finished' "$QD/notice"
-check "queue: runner gone when idle"   test ! -e "$QD/runner"
-GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1 >/dev/null
-sp key "$QD" 5 >/dev/null
-sp key "$QD" 6 >/dev/null
-out=$(sp queue "$QD" esc)
-check "queue: Esc clears it, stays"    grep -qF 'Queue cleared: Status, Last commit' <<<"$out"
-sp key "$QD" 7 >/dev/null
-out=$(sp queue "$QD" all)
-check "queue: Ctrl-X clears it"        grep -qF 'Queue cleared: Report' <<<"$out"
-check "queue: nothing left"            test -z "$(find "$QD/q" -name "0*")"
-check "queue: Esc, empty, exits"      test "$(sp queue "$QD" esc)" = abort
-out=$(sp queue "$QD" all)
-check "queue: empty queue is said"     grep -qF 'The queue is empty' <<<"$out"
-check "queue: key hint while empty"   grep -qF 'Queue: Bksp/Del/Esc' <<<"$out"
-rm -f "$QD/qdelay"
-check "queue: off, busy key waits"     test "$(sp key "$QD" 5)" = refresh-preview
-for _ in $(seq 60); do if [[ ! -e $QD/runner ]] && ! pgrep -f "$QD" >/dev/null; then break; fi; sleep 0.25; done
-check "commandQueue: bad value"        test "$(run config set commandQueue yes >/dev/null 2>&1; echo $?)" = 64
-check "queueDelaySeconds: out of range" test "$(run config set queueDelaySeconds 61 >/dev/null 2>&1; echo $?)" = 64
-run config set queueDelaySeconds 5 >/dev/null 2>&1
-check "queueDelaySeconds: saved"       test "$(jq .settings.queueDelaySeconds "$REPO_MANAGER_HOME/config.json")" = 5
-check "completion: queue keys"         test "$(comp config set queueD)" = queueDelaySeconds
-check "fzfLayout: bad value rejected" test "$(run config set fzfLayout grid >/dev/null 2>&1; echo $?)" = 64
-run config set fzfLayout split >/dev/null 2>&1
-check "fzfLayout: saved"              test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = split
-check "completion: fzfLayout values"  test "$(comp config set fzfLayout s)" = split
 
-# --- menu: needs a terminal, which python3 provides here; skipped without it
-# --- report: columns stay aligned when a repository name is longer than the column
-export REPO_MANAGER_HOME=$S/reportapp
-git init -q "$S/rep/short"
-git init -q "$S/rep/games-others/active-directory-exploitation-for-beginners"
-run source add rep "$S/rep" >/dev/null 2>&1
-run fetch >/dev/null 2>&1
-out=$(run report 2>/dev/null)
-header=$(awk 'NR == 1 { print index($0, "LAST FETCHED") }' <<<"$out")
-cols=$(awk 'NR > 1 { print index($0, " never ") + 1 }' <<<"$out" | sort -u) # where the date column starts on each row
-check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
-check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
-check "report: under its header"      test "$cols" = "$header"
-
-# --- report: only the selected sources (enabled, -s or -p), within their depth
-export REPO_MANAGER_HOME=$S/repselapp
-for n in a b c; do
-  git init -q "$S/repsel/$n/r$n"
-  run source add "$n" "$S/repsel/$n" >/dev/null 2>&1
-done
-git init -q "$S/repsel/a/x/deep"
-run fetch >/dev/null 2>&1
-run source disable b >/dev/null 2>&1
-reported() { run report --json "$@" 2>/dev/null | jq -r '[.repositories[].name] | sort | join(" ")'; }
-check "report: enabled sources only"  test "$(reported)" = "ra rc x/deep"
-check "report: -s, even disabled"     test "$(reported -s b)" = rb
-check "report: -p"                    test "$(reported -p "$S/repsel/c")" = rc
-check "report: -d"                    test "$(reported -s a -d 1)" = ra
-check "report: table filtered too"    test "$(run report -s b 2>/dev/null | tail -n +2 | wc -l)" = 1
-check "report: unknown source, exit 0" test "$(reported -s nosuch; run report -s nosuch >/dev/null 2>&1; echo $?)" = $'\n0'
-echo '{"version":2,"sources":[]}' >"$REPO_MANAGER_HOME/config.json"
-check "report: no sources, all state" test "$(reported)" = "ra rb rc x/deep"
-
-# --- source enable/disable take several names, and change nothing if one is unknown
-export REPO_MANAGER_HOME=$S/multiapp
-for n in a b c; do mkdir -p "$S/multi/$n"; run source add "$n" "$S/multi/$n" >/dev/null 2>&1; done
-run source disable a b >/dev/null 2>&1
-check "disable: several names"        test "$(enabled_list)" = "c"
-run source enable a nosuch >/dev/null 2>&1
-check "enable: unknown name fails"    test $? != 0
-check "enable: and changes nothing"   test "$(enabled_list)" = "c"
-run source enable a b >/dev/null 2>&1
-check "enable: several names"         test "$(enabled_list)" = "a b c"
-
-# --- an unreachable host is tried once per run, not once (plus a retry) per repository
-export REPO_MANAGER_HOME=$S/downapp
-printf '#!/bin/sh\necho x >>"%s"\necho "ssh: connect to host down.example port 22: Connection timed out" >&2\nexit 255\n' "$S/down-calls" >"$S/down-ssh"
-chmod +x "$S/down-ssh"
-for n in 1 2 3; do
-  git init -q "$S/down/r$n"
-  git -C "$S/down/r$n" remote add origin "ssh://git@down.example/r$n.git"
-done
-out=$(GIT_SSH_COMMAND=$S/down-ssh run fetch -p "$S/down" -j 1 2>/dev/null)
-check "unreachable: exit 2"           test $? = 2
-check "unreachable: one attempt"      test "$(sort -u "$S/down-calls" | wc -l)" = 1 -a "$(wc -l <"$S/down-calls")" -le 2
-check "unreachable: first says why"   test "$(grep -c '^    fetch failed: cannot connect to remote' <<<"$out")" = 1
-check "unreachable: others skipped"   test "$(grep -c '^    fetch failed: down.example was unreachable earlier' <<<"$out")" = 2
-
-# --- at most 8 network calls run against one host at once, whatever --jobs says
-export REPO_MANAGER_HOME=$S/slotapp
-mkdir -p "$S/slot-live"
-printf '#!/bin/sh\n: >"%s/$$"\nls "%s" | wc -l >>"%s"\nsleep 0.5\nrm -f "%s/$$"\necho "git@busy.example: Permission denied (publickey)." >&2\nexit 255\n' \
-  "$S/slot-live" "$S/slot-live" "$S/slot-max" "$S/slot-live" >"$S/slot-ssh"
-chmod +x "$S/slot-ssh"
-for n in $(seq 1 20); do
-  git init -q "$S/slot/r$n"
-  git -C "$S/slot/r$n" remote add origin "git@busy.example:x/r$n.git"
-done
-GIT_SSH_COMMAND=$S/slot-ssh run fetch -p "$S/slot" -j 32 >/dev/null 2>&1
-check "slots: every repo was tried"   test "$(wc -l <"$S/slot-max")" -ge 20
-check "slots: at most 8 per host"     test "$(sort -n "$S/slot-max" | tail -1)" -le 8
-
-# --- a connection the server drops (busy sshd) is retried once and reported clearly
-export REPO_MANAGER_HOME=$S/busyapp
-printf '#!/bin/sh\necho x >>"%s"\necho "kex_exchange_identification: Connection closed by remote host" >&2\nexit 255\n' "$S/busy-calls" >"$S/busy-ssh"
-chmod +x "$S/busy-ssh"
-git init -q "$S/busy/r"
-git -C "$S/busy/r" remote add origin "git@busy2.example:x/r.git"
-out=$(GIT_SSH_COMMAND=$S/busy-ssh run fetch -p "$S/busy" 2>/dev/null)
-check "busy: retried once"            test "$(wc -l <"$S/busy-calls")" -ge 2
-check "busy: clear message"           grep -q 'remote closed the connection' <<<"$out"
-
-# --- provider and protocol inside [..] line up too
-git init -q "$S/meta/a"; git -C "$S/meta/a" remote add origin https://github.com/u/a.git
-git init -q "$S/meta/b"; git -C "$S/meta/b" remote add origin git@bitbucket.org:u/b.git
-git init -q "$S/meta/c"
-out=$(run status -p "$S/meta" 2>/dev/null)
-check "repo lines: inner columns line up" test "$(grep '\[' <<<"$out" | awk -F'·' '{ print length($1) "," length($2) }' | sort -u | wc -l)" = 1
-
-# --- self-update: fast-forwards the clone the script runs from (followed through a symlink), then exits
-export REPO_MANAGER_HOME=$S/suapp
-git init -q --bare "$S/su-remote.git"
-git -C "$S/su-remote.git" symbolic-ref HEAD refs/heads/main
-git clone -q "$S/su-remote.git" "$S/su-dev" 2>/dev/null
-git -C "$S/su-dev" checkout -q -b main
-cp "$TOOL" "$S/su-dev/repo-manager.sh"
-echo notes >"$S/su-dev/notes.txt"
-git -C "$S/su-dev" add repo-manager.sh notes.txt
-git -C "$S/su-dev" commit -qm v1
-git -C "$S/su-dev" push -q origin main
-git clone -q "$S/su-remote.git" "$S/su-inst"
-mkdir -p "$S/su-bin"
-ln -s "$S/su-inst/repo-manager.sh" "$S/su-bin/repo-manager"
-su_release() { # version: a new commit on the remote
-  sed -i.bak "s/^readonly VERSION=.*/readonly VERSION=\"$1\"/" "$S/su-dev/repo-manager.sh"
-  rm -f "$S/su-dev/repo-manager.sh.bak"
-  git -C "$S/su-dev" commit -qam "v$1"
-  git -C "$S/su-dev" push -q origin main
+pick_sources() { # app dir: sources a and b enabled, c disabled
+  local n
+  export REPO_MANAGER_HOME=$S/$1
+  for n in a b c; do
+    git init -q "$S/pick/$n/r$n"
+    run source add "$n" "$S/pick/$n" >/dev/null 2>&1
+  done
+  run source disable c >/dev/null 2>&1
+  before=$(cksum <"$REPO_MANAGER_HOME/config.json")
 }
-su_run() { bash "$S/su-bin/repo-manager" --color never "$@" 2>&1; }
-out=$(su_run self-update)
-check "self-update: up to date"       grep -q 'is up to date' <<<"$out"
-su_release 9.0.0
-out=$(su_run self-update -n)
-check "self-update: dry run, no fetch" test "$(git -C "$S/su-inst" rev-parse origin/main)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
-out=$(su_run self-update)
-check "self-update: exit 0"           test $? = 0
-check "self-update: says so"          grep -q 'updated: .* -> 9.0.0' <<<"$out"
-check "self-update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
-su_release 9.1.0
-echo local >>"$S/su-inst/notes.txt"
-out=$(su_run self-update)
-check "self-update: dirty: exit 1"    test $? = 1
-check "self-update: dirty: says why"  grep -q 'uncommitted change' <<<"$out"
-check "self-update: dirty: not moved" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
-git -C "$S/su-inst" checkout -q -- notes.txt
-out=$(bash "$TOOL" self-update 2>&1)
-check "self-update: not a clone"      grep -q 'not part of a git clone' <<<"$out"
 
-# --- list, source list and branch lines: each column is as wide as its longest value
-git init -q "$S/rep2/x"
-run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1
-out=$(run list 2>/dev/null)
-check "list: columns line up"         test "$(grep -o '^[^/]* /' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
-check "list: no padding past the longest" grep -q '^a-source-name-longer-than-14 /' <<<"$out"
-out=$(run source list 2>/dev/null)
-check "source list: columns line up"  test "$(awk '{ print index($0, "/") }' <<<"${out//PATH/\/}" | sort -u | wc -l)" = 1
-check "source list: default depth shown" grep -qE '^a-source-name-longer-than-14 +true +[0-9]+ \(default\) ' <<<"$out"
-repo longbranch
-behind_branch "$S/longbranch/r" feature/a-branch-name-longer-than-24
-out=$(run status -p "$S/longbranch" 2>/dev/null)
-check "branch lines: messages line up" test "$(grep -o '^    [^ ]* *' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
-out=$(run status -p "$S/rep" 2>/dev/null)
-check "repo lines: [..] lines up"     test "$(grep '\[' <<<"$out" | awk '{ print index($0, "[") }' | sort -u | wc -l)" = 1
-check "help: at most 80 columns"      test "$(run --help | awk 'length > 80' | wc -l)" = 0
-git -C "$S/rep/short" commit -q --allow-empty -m "a subject"
-out=$(bash "$TOOL" --color always log -p "$S/rep/short" 2>/dev/null)
-check "log: hash is colored"          grep -q $'^    \e\[33m[0-9a-f]* *\e\[0m' <<<"$out"
-out=$(run log -p "$S/rep/short" --json 2>/dev/null)
-check "log: json message stays plain" grep -qE '^[0-9a-f]+ [0-9-]+ .*: a subject$' <<<"$(jq -r '.repos[0].events[0].message' <<<"$out")"
+hang_repo() { # a repository whose fetch goes through GIT_SSH_COMMAND
+  export REPO_MANAGER_HOME=$S/hangapp
+  git init -q "$S/hangsrc/h"
+  git -C "$S/hangsrc/h" remote add origin ssh://example.invalid/x.git
+  run source add h "$S/hangsrc" >/dev/null 2>&1
+}
 
 # Each argument is one key press, sent once the screen has been quiet. "@text" waits until text appears and "^" waits
 # for the menu prompt: the menu forgets keys pressed before its prompt, so menu keys must not be sent any earlier.
@@ -501,8 +140,441 @@ widest() { python3 -I -c 'import re, sys; print(max(len(l) for l in re.sub(r"\x1
 items() { grep -cE '^ +[0-9a-z]  ' <<<"$1"; }
 heads() { tr -d '\r' <<<"$2" | grep -cE "^  $1\$"; } # "  Pull" alone on a line: the title printed when a command runs
 status_is() { grep 'Sources:' <<<"$2" | tail -1 | grep -qF -- "$1  "; }
-if command -v python3 >/dev/null; then
-  export TERM=xterm-256color REPO_MANAGER_HOME=$S/menuapp
+has_fzf() { FZF_DEFAULT_OPTS=$MY_FZF fzf --no-input --filter=x </dev/null >/dev/null 2>&1 || (( $? == 1 )); } # 2: too old
+MY_FZF='--style full --height 75% --layout reverse --multi --border'
+fzf_menu() { FZF_DEFAULT_OPTS=$MY_FZF menu '@Repo Manager' "$@"; }
+
+# --- the parts: each runs in its own directory (S, HOME, ...) and process, so they share nothing and run in parallel
+
+part_git() {
+  # --- a branch held by a bisect is skipped and reported, not moved
+  repo bisect
+  c=$S/bisect/r
+  git -C "$c" bisect start HEAD HEAD~2 >/dev/null 2>&1
+  before=$(ref "$c" main)
+  out=$(run pull -n -p "$S/bisect" -d 1 2>&1)
+  check "bisect: dry run says skipped"  grep -q 'skipped, rebase or bisect' <<<"$out"
+  out=$(run pull -p "$S/bisect" -d 1 2>&1)
+  check "bisect: exit 0"                test $? = 0
+  check "bisect: reported as skipped"   grep -q 'skipped, rebase or bisect' <<<"$out"
+  check "bisect: branch not moved"      test "$before" = "$(ref "$c" main)"
+
+  # --- same for a rebase; other branches are still fast-forwarded
+  repo rebase
+  c=$S/rebase/r
+  behind_branch "$c" other
+  conflict_rebase "$c"
+  before=$(ref "$c" main)
+  out=$(run pull -p "$S/rebase" -d 1 2>&1)
+  check "rebase: exit 0"                test $? = 0
+  check "rebase: reported as skipped"   grep -q 'skipped, rebase or bisect' <<<"$out"
+  check "rebase: branch not moved"      test "$before" = "$(ref "$c" main)"
+  check "rebase: rebase still running"  rebasing "$c"
+  check "rebase: other branch updated"  test "$(ref "$c" other)" = "$(git -C "$c" rev-parse refs/remotes/origin/main)"
+
+  # --- the same when the rebase runs in a linked worktree outside the scanned directory
+  repo linked
+  c=$S/linked/r
+  behind_branch "$c" feature
+  git -C "$c" worktree add -q "$S/linked-wt" feature
+  conflict_rebase "$S/linked-wt"
+  before=$(ref "$c" feature)
+  out=$(run pull -p "$S/linked" -d 1 2>&1)
+  check "linked: reported as skipped"   grep -q 'feature .*skipped, rebase or bisect' <<<"$out"
+  check "linked: branch not moved"      test "$before" = "$(ref "$c" feature)"
+  check "linked: main fast-forwarded"   test "$(ref "$c" main)" = "$(git -C "$c" rev-parse refs/remotes/origin/main)"
+
+  # --- a dry run neither writes nor deletes logs, a real run still logs
+  repo dry
+  logs=$S/home/logs
+  mv "$logs" "$S/logs-before"
+  mkdir "$logs"
+  for i in 1 2 3 4 5 6 7; do : >"$logs/repoman-2000-01-0$i.log"; done
+  run sync -n -p "$S/dry" -d 1 >/dev/null 2>&1
+  check "dry run: logs unchanged"       test "$(find "$logs" -type f | wc -l)" = 7
+  run pull -p "$S/dry" -d 1 >/dev/null 2>&1
+  check "real run: writes a log"        test -s "$logs/repoman-$(date +%F).log"
+  check "real run: rotation still runs" test "$(find "$logs" -type f | wc -l)" -le 6
+
+  # --- log lines keep their columns, with and without a branch
+  git init -q "$S/badlog/r"
+  git -C "$S/badlog/r" remote add origin "$S/does-not-exist.git"
+  git -C "$S/badlog/r" commit -q --allow-empty -m x
+  run fetch -p "$S/badlog" -d 1 >/dev/null 2>&1
+  check "log: repo-level line"          logged "$S/badlog/r fetch: fetch failed:"
+  run pull -p "$S/bisect" -d 1 >/dev/null 2>&1
+  check "log: branch-level line"        logged "$S/bisect/r [main] pull: skipped,"
+
+  # --- config set keeps its value whole; everything else still parses as options
+  run config set sshOptions "-o BatchMode=yes" >/dev/null 2>&1
+  check "config: value starting with -" test "$(cfg sshOptions)" = "-o BatchMode=yes"
+  run config set sshOptions -- "-o ConnectTimeout=5" >/dev/null 2>&1
+  check "config: value after --"        test "$(cfg sshOptions)" = "-o ConnectTimeout=5"
+  run config set sshOptions --long=1 >/dev/null 2>&1
+  check "config: --x=y value stays whole" test "$(cfg sshOptions)" = "--long=1"
+  run config set jobs 8 -q >/dev/null 2>&1
+  check "config: option after the value" test "$(cfg jobs)" = 8
+  run sync --bogus >/dev/null 2>&1
+  check "args: unknown option is rejected" test $? = 64
+  run status --path="$S/dry" -d 1 >/dev/null 2>&1
+  check "args: --opt=value form works"  test $? = 0
+}
+
+part_paths() {
+  # --- relative paths become full paths everywhere
+  export REPO_MANAGER_HOME=$S/relapp
+  W=$S/rel/work
+  mkdir -p "$W/code/sub" "$S/rel/other/code" "$S/rel/other/dashdir"
+  cd "$W" || exit 1
+  run source add bare code >/dev/null 2>&1
+  check "source: bare relative path"    test "$(src bare)" = "$W/code"
+  run source add dot ./code/sub >/dev/null 2>&1
+  check "source: ./ path"               test "$(src dot)" = "$W/code/sub"
+  run source add up ../other/code/ >/dev/null 2>&1
+  check "source: ../ and trailing /"    test "$(src up)" = "$S/rel/other/code"
+  run source add here . >/dev/null 2>&1
+  check "source: current directory"     test "$(src here)" = "$W"
+  # shellcheck disable=SC2088  # the tool must expand a literal "~" itself
+  run source add tilde "~/rel/other" >/dev/null 2>&1
+  check "source: ~ path"                test "$(src tilde)" = "$S/rel/other"
+  CDPATH=$S/rel/other run source add cdpath code >/dev/null 2>&1
+  check "source: CDPATH is ignored"     test "$(src cdpath)" = "$W/code"
+  run source add nope ./does-not-exist >/dev/null 2>&1
+  check "source: missing dir is refused" test $? = 1
+  check "source: nothing saved for it"  test -z "$(src nope)"
+  git init -q "$S/rel/other/code/repo"
+  run list -p ../other -d 2 2>/dev/null | grep -qF "$S/rel/other/code/repo"
+  check "-p: relative path"             test $? = 0
+
+  run exclude add ./gone/repo >/dev/null 2>&1
+  check "exclude: path not there yet"   excluded "$W/gone/repo"
+  run exclude add ../gone2/./x/../y >/dev/null 2>&1
+  check "exclude: . and .. resolved"    excluded "$S/rel/gone2/y"
+  run exclude add './gl*b/x' >/dev/null 2>&1
+  check "exclude: relative glob"        excluded "$W/gl*b/x"
+  run exclude add code >/dev/null 2>&1
+  check "exclude: existing dir"         excluded "$W/code"
+  run exclude add somename >/dev/null 2>&1
+  check "exclude: repo name stays"      excluded somename
+  run exclude add '*/vendor' >/dev/null 2>&1
+  check "exclude: leading glob stays"   excluded '*/vendor'
+  run exclude remove ./gone/repo >/dev/null 2>&1
+  if excluded "$W/gone/repo"; then r=1; else r=0; fi
+  check "exclude: remove by relative path" test "$r" = 0
+  git init -q "$W/gone2"
+  run exclude add ./gone2 >/dev/null 2>&1
+  run list -p . -d 1 2>/dev/null | grep -qF "$W/gone2"
+  check "exclude: relative path matches" test $? = 1
+
+  export REPO_MANAGER_HOME=$S/handapp
+  mkdir "$REPO_MANAGER_HOME"
+  git init -q "$S/handrepos/r"
+  git init -q "$S/handrepos/hidden"
+  jq -n '{version: 2, settings: {}, sources: [{name: "rel", path: "../handrepos", enabled: true}, {name: "til", path: "~/rel/other", enabled: true}], exclusions: ["../handrepos/hidden"]}' >"$REPO_MANAGER_HOME/config.json"
+  out=$(cd "$REPO_MANAGER_HOME" && run source list 2>&1)
+  check "config: relative shown in full" grep -qF "$S/handrepos" <<<"$out"
+  check "config: ~ path not missing"    test "$(grep -c missing <<<"$out")" = 0
+  out=$(cd "$REPO_MANAGER_HOME" && run list -s rel 2>/dev/null)
+  check "config: relative is from the current dir" grep -qF "$S/handrepos/r" <<<"$out"
+  check "config: relative exclusion"    test "$(grep -c hidden <<<"$out")" = 0
+  out=$(cd / && run source list 2>&1)
+  check "config: elsewhere it is missing" grep -q 'rel .*missing' <<<"$out"
+
+  cd "$S/rel" || exit 1
+  check "relative REPO_MANAGER_HOME"    test "$(REPO_MANAGER_HOME=./relhome run config path)" = "$S/rel/relhome/config.json"
+  ln -s "$S/rel/relhome" "$S/rel/linkhome"
+  check "absolute REPO_MANAGER_HOME is kept as is" test "$(REPO_MANAGER_HOME=$S/rel/linkhome run config path)" = "$S/rel/linkhome/config.json"
+  mkdir reltmp
+  TMPDIR=./reltmp run status -p other -d 2 >/dev/null 2>&1
+  check "relative TMPDIR"               test $? = 0
+  check "relative TMPDIR: cleaned up"   test -z "$(find reltmp -mindepth 1)"
+}
+
+part_completion() {
+  mkdir -p "$S/compsrc/alpha" "$S/compsrc/beta" "$S/compdir/sub one"
+  REPO_MANAGER_HOME=$S/compapp run source add alpha "$S/compsrc/alpha" >/dev/null 2>&1
+  REPO_MANAGER_HOME=$S/compapp run source add beta "$S/compsrc/beta" >/dev/null 2>&1
+  REPO_MANAGER_HOME=$S/compapp run exclude add 'old *' >/dev/null 2>&1
+  check "completion: commands"          grep -qx completion <<<"$(comp '')"
+  check "completion: options"           test "$(comp --co)" = $'--color'
+  check "completion: option values"     test "$(comp --color a | sort | tr '\n' ' ')" = 'always auto '
+  check "completion: -s source names"   test "$(comp -s '' | tr '\n' ' ')" = 'alpha beta '
+  check "completion: subcommands"       grep -qx disable <<<"$(comp -q source '')"
+  check "completion: source name"       test "$(comp source disable b)" = beta
+  check "completion: config keys"       grep -qx useFzf <<<"$(comp config set '')"
+  check "completion: bool values"       test "$(comp config set useFzf t)" = true
+  check "completion: exclusion, quoted" test "$(comp exclude remove o)" = 'old\ \*'
+  check "completion: directories"       test "$(comp source add x "$S/compdir/s")" = "$S/compdir/sub one"
+  check "completion: after -p"          test "$(comp status -p "$S/compdir/s")" = "$S/compdir/sub one"
+  REPO_MANAGER_HOME=$S/nocomp run completion >/dev/null
+  check "completion: changes nothing"   test ! -e "$S/nocomp"
+  for o in $(grep -oE '^ +(-[a-z]\|)?--[a-z-]+\)' "$TOOL" | tr -d ' )' | tr '|' '\n' | sort -u); do # every option parse_args takes
+    check "completion knows $o"         grep -qE -- "(^|[ '])${o}([ ']|\$)" <(run completion)
+  done
+}
+
+part_split() {
+  # --- split fzf layout: the helper that fzf runs for each key and for the preview, checked without fzf
+  export REPO_MANAGER_HOME=$S/splitapp
+  git init -q "$S/splitsrc/r1"
+  run source add sp "$S/splitsrc" >/dev/null 2>&1
+  SD=$S/splitdir
+  mkdir -p "$SD"
+  check "split: hint before any command" grep -qF 'output of each command appears here' <(sp follow "$SD" 5)
+  check "split: typing keys leave fzf"  test "$(sp key "$SD" s)" = accept
+  # no terminal here (setsid), so the width comes from FZF_COLUMNS
+  check "split: resize keeps the menu"  test "$(FZF_COLUMNS=120 setsid -w bash "$TOOL" -- __split size 34 </dev/null)" = 'change-preview-window(right,86,follow,wrap)'
+  check "split: preview keeps a third"  test "$(FZF_COLUMNS=60 setsid -w bash "$TOOL" -- __split size 50 </dev/null)" = 'change-preview-window(right,20,follow,wrap)'
+  check "split: a command starts"       test "$(sp key "$SD" 5)" = refresh-preview
+  out=$(sp follow "$SD" 5)
+  check "split: followed to the end"    grep -qF '(finished, exit code 0)' <<<"$out"
+  check "split: command output shown"   grep -qF 'sp/r1' <<<"$out"
+  git -C "$S/splitsrc/r1" remote add origin ssh://example.invalid/x.git
+  GIT_SSH_COMMAND='sleep 2 #' sp key "$SD" 1 >/dev/null
+  check "split: busy, second waits"     test "$(sp key "$SD" 5)" = refresh-preview
+  check "split: busy, first kept"       grep -qF Fetch <(head -n 1 "$SD/out")
+  out=$(sp follow "$SD" 1)
+  check "split: busy note shown"        grep -qF '(Status waits: Fetch is still running)' <<<"$out"
+  check "split: first one finished"     grep -qF '(finished, exit code' <<<"$out"
+  check "commandQueue: bad value"        test "$(run config set commandQueue yes >/dev/null 2>&1; echo $?)" = 64
+  check "queueDelaySeconds: out of range" test "$(run config set queueDelaySeconds 61 >/dev/null 2>&1; echo $?)" = 64
+  run config set queueDelaySeconds 5 >/dev/null 2>&1
+  check "queueDelaySeconds: saved"       test "$(jq .settings.queueDelaySeconds "$REPO_MANAGER_HOME/config.json")" = 5
+  check "completion: queue keys"         test "$(comp config set queueD)" = queueDelaySeconds
+  check "fzfLayout: bad value rejected" test "$(run config set fzfLayout grid >/dev/null 2>&1; echo $?)" = 64
+  run config set fzfLayout split >/dev/null 2>&1
+  check "fzfLayout: saved"              test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = split
+  check "completion: fzfLayout values"  test "$(comp config set fzfLayout s)" = split
+}
+
+part_queue() {
+  # --- command queue (settings.commandQueue): the helper queues keys while a command runs; a runner starts them in order
+  export REPO_MANAGER_HOME=$S/queueapp
+  git init -q "$S/splitsrc/r1"
+  git -C "$S/splitsrc/r1" remote add origin ssh://example.invalid/x.git
+  run source add sp "$S/splitsrc" >/dev/null 2>&1
+  QD=$S/queuedir
+  mkdir -p "$QD"
+  printf 'Repo Manager\nSources' >"$QD/head"
+  echo 1 >"$QD/qdelay"
+  out=$(GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1)
+  check "queue: idle key starts at once"  grep -qF 'refresh-preview+' <<<"$out"
+  check "queue: running shown"           grep -qE 'Fetch +running' <<<"$out"
+  out=$(sp key "$QD" 5)
+  check "queue: busy key is queued"      grep -qE 'Status +undo 1s' <<<"$out"
+  check "queue: notice says so"          grep -qF 'Status queued (1 waiting)' <<<"$out"
+  sp key "$QD" 8 >/dev/null
+  sp key "$QD" 9 >/dev/null
+  check "queue: three waiting"           test "$(find "$QD/q" -name "0*" | wc -l)" = 3
+  out=$(sp queue "$QD" last)
+  check "queue: Backspace drops the last" grep -qF 'Show sources taken off the queue' <<<"$out"
+  out=$(sp queue "$QD" first)
+  check "queue: Delete drops the first"  grep -qF 'Status taken off the queue' <<<"$out"
+  check "queue: List still waits"        grep -qE 'List +(undo|queued)' <<<"$out"
+  for _ in $(seq 60); do if [[ ! -e $QD/runner && -e $QD/rc ]]; then break; fi; sleep 0.25; done
+  check "queue: next ran after the first" grep -qF 'List  (repo-manager.sh list)' "$QD/out"
+  check "queue: runner reported the end" grep -qF 'List finished' "$QD/notice"
+  check "queue: runner gone when idle"   test ! -e "$QD/runner"
+  GIT_SSH_COMMAND='sleep 2 #' sp key "$QD" 1 >/dev/null
+  sp key "$QD" 5 >/dev/null
+  sp key "$QD" 6 >/dev/null
+  out=$(sp queue "$QD" esc)
+  check "queue: Esc clears it, stays"    grep -qF 'Queue cleared: Status, Last commit' <<<"$out"
+  sp key "$QD" 7 >/dev/null
+  out=$(sp queue "$QD" all)
+  check "queue: Ctrl-X clears it"        grep -qF 'Queue cleared: Report' <<<"$out"
+  check "queue: nothing left"            test -z "$(find "$QD/q" -name "0*")"
+  check "queue: Esc, empty, exits"      test "$(sp queue "$QD" esc)" = abort
+  out=$(sp queue "$QD" all)
+  check "queue: empty queue is said"     grep -qF 'The queue is empty' <<<"$out"
+  check "queue: key hint while empty"   grep -qF 'Queue: Bksp/Del/Esc' <<<"$out"
+  rm -f "$QD/qdelay"
+  check "queue: off, busy key waits"     test "$(sp key "$QD" 5)" = refresh-preview
+  for _ in $(seq 60); do if [[ ! -e $QD/runner ]] && ! pgrep -f "$QD" >/dev/null; then break; fi; sleep 0.25; done
+}
+
+part_report() {
+  # --- report: columns stay aligned when a repository name is longer than the column
+  export REPO_MANAGER_HOME=$S/reportapp
+  git init -q "$S/rep/short"
+  git init -q "$S/rep/games-others/active-directory-exploitation-for-beginners"
+  run source add rep "$S/rep" >/dev/null 2>&1
+  run fetch >/dev/null 2>&1
+  out=$(run report 2>/dev/null)
+  header=$(awk 'NR == 1 { print index($0, "LAST FETCHED") }' <<<"$out")
+  cols=$(awk 'NR > 1 { print index($0, " never ") + 1 }' <<<"$out" | sort -u) # where the date column starts on each row
+  check "report: one row per repo"      test "$(tail -n +2 <<<"$out" | wc -l)" = 2
+  check "report: columns line up"       test "$(wc -l <<<"$cols")" = 1
+  check "report: under its header"      test "$cols" = "$header"
+
+  # --- report: only the selected sources (enabled, -s or -p), within their depth
+  export REPO_MANAGER_HOME=$S/repselapp
+  for n in a b c; do
+    git init -q "$S/repsel/$n/r$n"
+    run source add "$n" "$S/repsel/$n" >/dev/null 2>&1
+  done
+  git init -q "$S/repsel/a/x/deep"
+  run fetch >/dev/null 2>&1
+  run source disable b >/dev/null 2>&1
+  reported() { run report --json "$@" 2>/dev/null | jq -r '[.repositories[].name] | sort | join(" ")'; }
+  check "report: enabled sources only"  test "$(reported)" = "ra rc x/deep"
+  check "report: -s, even disabled"     test "$(reported -s b)" = rb
+  check "report: -p"                    test "$(reported -p "$S/repsel/c")" = rc
+  check "report: -d"                    test "$(reported -s a -d 1)" = ra
+  check "report: table filtered too"    test "$(run report -s b 2>/dev/null | tail -n +2 | wc -l)" = 1
+  check "report: unknown source, exit 0" test "$(reported -s nosuch; run report -s nosuch >/dev/null 2>&1; echo $?)" = $'\n0'
+  echo '{"version":2,"sources":[]}' >"$REPO_MANAGER_HOME/config.json"
+  check "report: no sources, all state" test "$(reported)" = "ra rb rc x/deep"
+
+  # --- source enable/disable take several names, and change nothing if one is unknown
+  export REPO_MANAGER_HOME=$S/multiapp
+  for n in a b c; do mkdir -p "$S/multi/$n"; run source add "$n" "$S/multi/$n" >/dev/null 2>&1; done
+  run source disable a b >/dev/null 2>&1
+  check "disable: several names"        test "$(enabled_list)" = "c"
+  run source enable a nosuch >/dev/null 2>&1
+  check "enable: unknown name fails"    test $? != 0
+  check "enable: and changes nothing"   test "$(enabled_list)" = "c"
+  run source enable a b >/dev/null 2>&1
+  check "enable: several names"         test "$(enabled_list)" = "a b c"
+
+  # --- list, source list and branch lines: each column is as wide as its longest value
+  export REPO_MANAGER_HOME=$S/reportapp
+  git init -q "$S/rep2/x"
+  run source add a-source-name-longer-than-14 "$S/rep2" >/dev/null 2>&1
+  out=$(run list 2>/dev/null)
+  check "list: columns line up"         test "$(grep -o '^[^/]* /' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
+  check "list: no padding past the longest" grep -q '^a-source-name-longer-than-14 /' <<<"$out"
+  out=$(run source list 2>/dev/null)
+  check "source list: columns line up"  test "$(awk '{ print index($0, "/") }' <<<"${out//PATH/\/}" | sort -u | wc -l)" = 1
+  check "source list: default depth shown" grep -qE '^a-source-name-longer-than-14 +true +[0-9]+ \(default\) ' <<<"$out"
+  repo longbranch
+  behind_branch "$S/longbranch/r" feature/a-branch-name-longer-than-24
+  out=$(run status -p "$S/longbranch" 2>/dev/null)
+  check "branch lines: messages line up" test "$(grep -o '^    [^ ]* *' <<<"$out" | awk '{ print length }' | sort -u | wc -l)" = 1
+  out=$(run status -p "$S/rep" 2>/dev/null)
+  check "repo lines: [..] lines up"     test "$(grep '\[' <<<"$out" | awk '{ print index($0, "[") }' | sort -u | wc -l)" = 1
+  check "help: at most 80 columns"      test "$(run --help | awk 'length > 80' | wc -l)" = 0
+  git -C "$S/rep/short" commit -q --allow-empty -m "a subject"
+  out=$(bash "$TOOL" --color always log -p "$S/rep/short" 2>/dev/null)
+  check "log: hash is colored"          grep -q $'^    \e\[33m[0-9a-f]* *\e\[0m' <<<"$out"
+  out=$(run log -p "$S/rep/short" --json 2>/dev/null)
+  check "log: json message stays plain" grep -qE '^[0-9a-f]+ [0-9-]+ .*: a subject$' <<<"$(jq -r '.repos[0].events[0].message' <<<"$out")"
+}
+
+part_network() {
+  # --- an unreachable host is tried once per run, not once (plus a retry) per repository
+  export REPO_MANAGER_HOME=$S/downapp
+  printf '#!/bin/sh\necho x >>"%s"\necho "ssh: connect to host down.example port 22: Connection timed out" >&2\nexit 255\n' "$S/down-calls" >"$S/down-ssh"
+  chmod +x "$S/down-ssh"
+  for n in 1 2 3; do
+    git init -q "$S/down/r$n"
+    git -C "$S/down/r$n" remote add origin "ssh://git@down.example/r$n.git"
+  done
+  out=$(GIT_SSH_COMMAND=$S/down-ssh run fetch -p "$S/down" -j 1 2>/dev/null)
+  check "unreachable: exit 2"           test $? = 2
+  check "unreachable: one attempt"      test "$(sort -u "$S/down-calls" | wc -l)" = 1 -a "$(wc -l <"$S/down-calls")" -le 2
+  check "unreachable: first says why"   test "$(grep -c '^    fetch failed: cannot connect to remote' <<<"$out")" = 1
+  check "unreachable: others skipped"   test "$(grep -c '^    fetch failed: down.example was unreachable earlier' <<<"$out")" = 2
+
+  # --- at most 8 network calls run against one host at once, whatever --jobs says
+  export REPO_MANAGER_HOME=$S/slotapp
+  mkdir -p "$S/slot-live"
+  printf '#!/bin/sh\n: >"%s/$$"\nls "%s" | wc -l >>"%s"\nsleep 0.5\nrm -f "%s/$$"\necho "git@busy.example: Permission denied (publickey)." >&2\nexit 255\n' \
+    "$S/slot-live" "$S/slot-live" "$S/slot-max" "$S/slot-live" >"$S/slot-ssh"
+  chmod +x "$S/slot-ssh"
+  for n in $(seq 1 20); do
+    git init -q "$S/slot/r$n"
+    git -C "$S/slot/r$n" remote add origin "git@busy.example:x/r$n.git"
+  done
+  GIT_SSH_COMMAND=$S/slot-ssh run fetch -p "$S/slot" -j 32 >/dev/null 2>&1
+  check "slots: every repo was tried"   test "$(wc -l <"$S/slot-max")" -ge 20
+  check "slots: at most 8 per host"     test "$(sort -n "$S/slot-max" | tail -1)" -le 8
+
+  # --- a connection the server drops (busy sshd) is retried once and reported clearly
+  export REPO_MANAGER_HOME=$S/busyapp
+  printf '#!/bin/sh\necho x >>"%s"\necho "kex_exchange_identification: Connection closed by remote host" >&2\nexit 255\n' "$S/busy-calls" >"$S/busy-ssh"
+  chmod +x "$S/busy-ssh"
+  git init -q "$S/busy/r"
+  git -C "$S/busy/r" remote add origin "git@busy2.example:x/r.git"
+  out=$(GIT_SSH_COMMAND=$S/busy-ssh run fetch -p "$S/busy" 2>/dev/null)
+  check "busy: retried once"            test "$(wc -l <"$S/busy-calls")" -ge 2
+  check "busy: clear message"           grep -q 'remote closed the connection' <<<"$out"
+
+  # --- provider and protocol inside [..] line up too
+  git init -q "$S/meta/a"; git -C "$S/meta/a" remote add origin https://github.com/u/a.git
+  git init -q "$S/meta/b"; git -C "$S/meta/b" remote add origin git@bitbucket.org:u/b.git
+  git init -q "$S/meta/c"
+  out=$(run status -p "$S/meta" 2>/dev/null)
+  check "repo lines: inner columns line up" test "$(grep '\[' <<<"$out" | awk -F'·' '{ print length($1) "," length($2) }' | sort -u | wc -l)" = 1
+}
+
+part_selfupdate() {
+  # --- self-update: fast-forwards the clone the script runs from (followed through a symlink), then exits
+  export REPO_MANAGER_HOME=$S/suapp
+  git init -q --bare "$S/su-remote.git"
+  git -C "$S/su-remote.git" symbolic-ref HEAD refs/heads/main
+  git clone -q "$S/su-remote.git" "$S/su-dev" 2>/dev/null
+  git -C "$S/su-dev" checkout -q -b main
+  cp "$TOOL" "$S/su-dev/repo-manager.sh"
+  echo notes >"$S/su-dev/notes.txt"
+  git -C "$S/su-dev" add repo-manager.sh notes.txt
+  git -C "$S/su-dev" commit -qm v1
+  git -C "$S/su-dev" push -q origin main
+  git clone -q "$S/su-remote.git" "$S/su-inst"
+  mkdir -p "$S/su-bin"
+  ln -s "$S/su-inst/repo-manager.sh" "$S/su-bin/repo-manager"
+  su_release() { # version: a new commit on the remote
+    sed -i.bak "s/^readonly VERSION=.*/readonly VERSION=\"$1\"/" "$S/su-dev/repo-manager.sh"
+    rm -f "$S/su-dev/repo-manager.sh.bak"
+    git -C "$S/su-dev" commit -qam "v$1"
+    git -C "$S/su-dev" push -q origin main
+  }
+  su_run() { bash "$S/su-bin/repo-manager" --color never "$@" 2>&1; }
+  out=$(su_run self-update)
+  check "self-update: up to date"       grep -q 'is up to date' <<<"$out"
+  su_release 9.0.0
+  out=$(su_run self-update -n)
+  check "self-update: dry run, no fetch" test "$(git -C "$S/su-inst" rev-parse origin/main)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+  out=$(su_run self-update)
+  check "self-update: exit 0"           test $? = 0
+  check "self-update: says so"          grep -q 'updated: .* -> 9.0.0' <<<"$out"
+  check "self-update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+  su_release 9.1.0
+  echo local >>"$S/su-inst/notes.txt"
+  out=$(su_run self-update)
+  check "self-update: dirty: exit 1"    test $? = 1
+  check "self-update: dirty: says why"  grep -q 'uncommitted change' <<<"$out"
+  check "self-update: dirty: not moved" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+  git -C "$S/su-inst" checkout -q -- notes.txt
+  out=$(bash "$TOOL" self-update 2>&1)
+  check "self-update: not a clone"      grep -q 'not part of a git clone' <<<"$out"
+
+  if ! command -v python3 >/dev/null; then return; fi # the rest needs a terminal
+
+  # --- the menu checks for an update when it starts, and exits after one
+  out=$(TOOL=$S/su-bin/repo-manager plain_menu 0)
+  check "menu update: says so"          grep -q 'updated: 9.0.0 -> 9.1.0' <<<"$out"
+  check "menu update: menu not shown"   test "$(items "$out")" = 0
+  check "menu update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+  su_release 9.2.0
+  REPO_MANAGER_HOME=$S/suapp run config set selfUpdate false >/dev/null 2>&1
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu 0)
+  check "menu update: can be turned off" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
+  check "menu update: menu shown"       test "$(items "$out")" = 17
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u)
+  check "menu u: updates even when off" grep -q 'updated: 9.1.0 -> 9.2.0' <<<"$out"
+  check "menu u: clone moved"           test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
+  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u ^ 0)
+  check "menu u: up to date, menu stays" grep -q 'is up to date' <<<"$out"
+}
+
+# menu parts need a terminal, which python3 provides
+
+part_menu_add() {
+  # --- adding a source from the menu
+  export REPO_MANAGER_HOME=$S/menuapp
+  W=$S/rel/work
+  mkdir -p "$W" "$S/rel/other/code" "$S/rel/other/dashdir"
   cd "$W" || exit 1
   out=$(plain_menu 0)
   check "menu: exits cleanly"           test $? = 0
@@ -515,6 +587,22 @@ if command -v python3 >/dev/null; then
   plain_menu a '../other/co\t' '\n' '\x15tabbed\n' '3\n' ^ 0 >/dev/null
   check "menu: Tab completion, own name" test "$(src tabbed)" = "$S/rel/other/code"
   check "menu: depth saved"             test "$(jq '.sources[] | select(.name == "tabbed") | .maxDepth' "$REPO_MANAGER_HOME/config.json")" = 3
+  if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
+    mkdir "$W/čast"
+    LC_ALL='' LC_CTYPE='' LANG=C.UTF-8 plain_menu a './čast\n' '\n' '\n' ^ 0 >/dev/null
+    check "menu: non-ASCII path intact"  test "$(jq -r '.sources[-1].path' "$REPO_MANAGER_HOME/config.json")" = "$W/čast"
+  else
+    echo "skip  non-ASCII menu path (no C.UTF-8 locale)"
+  fi
+}
+
+part_menu_add_cancel() {
+  # --- the add form: bad input, Esc and dry run save nothing
+  export REPO_MANAGER_HOME=$S/menuapp
+  W=$S/rel/work
+  mkdir -p "$W" "$S/rel/other/code" "$S/rel/other/dashdir"
+  cd "$W" || exit 1
+  run source add code "$S/rel/other/code" >/dev/null 2>&1
   before=$(cksum <"$REPO_MANAGER_HOME/config.json")
   out=$(plain_menu a './does-not-exist\n' '\x1b' ^ 0)
   check "menu: bad directory is reported" has 'No such directory: ./does-not-exist' "$out"
@@ -529,22 +617,20 @@ if command -v python3 >/dev/null; then
   check "menu: bad depth is reported"   has 'number from 0 to 20' "$out"
   out=$(plain_menu a '../oth\x1b' ^ 0)
   check "menu: Esc while typing goes back" at_prompt "$out"
-  out=$(plain_menu c 2 '\x1b' ^ 0)
+  out=$(plain_menu c ^ 2 '\x1b' ^ 0 ^ 0)
   check "menu: Esc in a settings prompt" at_prompt "$out"
   check "menu: Esc saves nothing"       test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   plain_menu d ^ a '../other/dashdir\n' '\n' '\n' ^ 0 >/dev/null
   check "menu: dry run saves nothing"   test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   plain_menu a '\n' ^ 0 >/dev/null
   check "menu: empty directory cancels" test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
-  if locale -a 2>/dev/null | grep -qiE '^c\.utf-?8$'; then
-    mkdir "$W/čast"
-    LC_ALL='' LC_CTYPE='' LANG=C.UTF-8 plain_menu a './čast\n' '\n' '\n' ^ 0 >/dev/null
-    check "menu: non-ASCII path intact"  test "$(jq -r '.sources[-1].path' "$REPO_MANAGER_HOME/config.json")" = "$W/čast"
-  else
-    echo "skip  non-ASCII menu path (no C.UTF-8 locale)"
-  fi
+}
 
+part_menu_keys() {
   # --- no key is needed after a command, and its output stays on screen
+  export REPO_MANAGER_HOME=$S/menuapp
+  git init -q "$S/keysrc/r"
+  run source add keys "$S/keysrc" >/dev/null 2>&1
   out=$(plain_menu 5 ^ 0)
   check "keys: exit status 0 without Enter" test $? = 0
   check "keys: command ran"             test "$(heads Status "$out")" = 1
@@ -569,30 +655,13 @@ if command -v python3 >/dev/null; then
   check "keys: dumb terminal works"     test $? = 0
 
   # --- keys pressed while a command runs must not start the next command
-  export REPO_MANAGER_HOME=$S/hangapp
-  git init -q "$S/hangsrc/h"
-  git -C "$S/hangsrc/h" remote add origin ssh://example.invalid/x.git
-  run source add h "$S/hangsrc" >/dev/null 2>&1
+  hang_repo
   out=$(GIT_SSH_COMMAND='sleep 1 #' plain_menu 1 2 ^ 0)
   check "keys: fetch ran"               test "$(heads Fetch "$out")" = 1
   check "keys: early key was forgotten" test "$(heads Pull "$out")" = 0
+}
 
-  # --- the menu checks for an update when it starts, and exits after one
-  out=$(TOOL=$S/su-bin/repo-manager plain_menu 0)
-  check "menu update: says so"          grep -q 'updated: 9.0.0 -> 9.1.0' <<<"$out"
-  check "menu update: menu not shown"   test "$(items "$out")" = 0
-  check "menu update: clone moved"      test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
-  su_release 9.2.0
-  REPO_MANAGER_HOME=$S/suapp run config set selfUpdate false >/dev/null 2>&1
-  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu 0)
-  check "menu update: can be turned off" test "$(git -C "$S/su-inst" rev-parse HEAD)" != "$(git -C "$S/su-dev" rev-parse HEAD)"
-  check "menu update: menu shown"       test "$(items "$out")" = 17
-  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u)
-  check "menu u: updates even when off" grep -q 'updated: 9.1.0 -> 9.2.0' <<<"$out"
-  check "menu u: clone moved"           test "$(git -C "$S/su-inst" rev-parse HEAD)" = "$(git -C "$S/su-dev" rev-parse HEAD)"
-  out=$(REPO_MANAGER_HOME=$S/suapp TOOL=$S/su-bin/repo-manager plain_menu u ^ 0)
-  check "menu u: up to date, menu stays" grep -q 'is up to date' <<<"$out"
-
+part_menu_fzf_fallback() {
   # --- useFzf false prints the menu even where fzf works (a fake fzf that logs its calls and cancels)
   mkdir -p "$S/fakefzf"
   printf '#!/bin/sh\necho "$*" >>"%s/fzf.log"\ncase "$*" in *--filter*) exit 0 ;; esac\nexit 130\n' "$S" >"$S/fakefzf/fzf"
@@ -615,42 +684,52 @@ case "\$*" in *--filter*) exit 0 ;; esac
 if [[ ! -e $S/ff.once ]]; then touch "$S/ff.once"; printf '1\n1  Fetch\n'; exit 0; fi
 k=; IFS= read -r -s -n 1 -t 1.5 k </dev/tty; echo "got:[\$k]" >>"$S/ff.log"; exit 130
 EOF
-  export REPO_MANAGER_HOME=$S/hangapp
+  hang_repo
   out=$(GIT_SSH_COMMAND='sleep 1 #' PATH=$S/fakefzf:$PATH menu '@Fetch' 3)
   check "fzf: early key was forgotten"  test "$(cat "$S/ff.log" 2>/dev/null)" = 'got:[]'
   check "fzf: push did not run"         test "$(heads Push "$out")" = 0
 
+  # --- fzf that passes the check but then fails: fall back instead of stopping
+  export REPO_MANAGER_HOME=$S/fzffailapp
+  mkdir "$S/fakebin"
+  printf '#!/bin/sh\ncase "$*" in *--filter*) exit 1 ;; esac\nexit 3\n' >"$S/fakebin/fzf"
+  chmod +x "$S/fakebin/fzf"
+  out=$(PATH=$S/fakebin:$PATH menu ^ 0)
+  check "fzf fails: exit 0"             test $? = 0
+  check "fzf fails: built-in menu"      test "$(items "$out")" = 17
+}
+
+part_menu_settings() {
   # --- settings screen (c): every change goes through config set / source / exclude
   export REPO_MANAGER_HOME=$S/setapp
   git init -q "$S/setsrc/one/r1"
   git init -q "$S/setsrc/two/r2"
   run source add one "$S/setsrc/one" >/dev/null 2>&1
   run source add two "$S/setsrc/two" >/dev/null 2>&1
-  cfg() { jq -c "$1" "$REPO_MANAGER_HOME/config.json"; }
   out=$(plain_menu c ^ 2 '\x15' '8\n' ^ 4 ^ 9 '\x15git.acme.io=gitlab\n' ^ n 'r1\n' ^ 0 ^ 0)
-  check "settings: number saved"        test "$(cfg .settings.jobs)" = 8
-  check "settings: bool toggled"        test "$(cfg .settings.includeNestedRepos)" = true
-  check "settings: map saved"           test "$(cfg .settings.hostProviders)" = '{"git.acme.io":"gitlab"}'
-  check "settings: exclusion added"     test "$(cfg .exclusions)" = '["r1"]'
+  check "settings: number saved"        test "$(cfgc .settings.jobs)" = 8
+  check "settings: bool toggled"        test "$(cfgc .settings.includeNestedRepos)" = true
+  check "settings: map saved"           test "$(cfgc .settings.hostProviders)" = '{"git.acme.io":"gitlab"}'
+  check "settings: exclusion added"     test "$(cfgc .exclusions)" = '["r1"]'
   check "settings: shows new value"     grep -qE '^ +2  jobs +8' <<<"$(tr -d '\r' <<<"$out")"
   check "settings: back to the menu"    at_prompt "$out"
   out=$(plain_menu c ^ 2 '\x15' '99\n' ^ m '1\n' ^ x '2\n' ^ 0 ^ 0)
   check "settings: bad value reported"  has 'jobs must be 1-64' "$out"
-  check "settings: bad value not saved" test "$(cfg .settings.jobs)" = 8
-  check "settings: exclusion removed"   test "$(cfg .exclusions)" = '[]'
-  check "settings: source removed"      test "$(cfg '[.sources[].name]')" = '["one"]'
+  check "settings: bad value not saved" test "$(cfgc .settings.jobs)" = 8
+  check "settings: exclusion removed"   test "$(cfgc .exclusions)" = '[]'
+  check "settings: source removed"      test "$(cfgc '[.sources[].name]')" = '["one"]'
   check "settings: menu kept open"      at_prompt "$out"
   before=$(cksum <"$REPO_MANAGER_HOME/config.json")
   out=$(plain_menu d ^ c ^ 4 ^ 8 '\x15\n' ^ 0 ^ 0)
   check "settings: dry run saves nothing" test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
   check "settings: dry run says so"     has 'config set includeNestedRepos false' "$out"
   run config set pruneDirs 'a, b  c' >/dev/null 2>&1
-  check "config set pruneDirs: list"    test "$(cfg .settings.pruneDirs)" = '["a","b","c"]'
+  check "config set pruneDirs: list"    test "$(cfgc .settings.pruneDirs)" = '["a","b","c"]'
   run config set pruneDirs '' >/dev/null 2>&1
-  check "config set pruneDirs: empty"   test "$(cfg .settings.pruneDirs)" = '[]'
+  check "config set pruneDirs: empty"   test "$(cfgc .settings.pruneDirs)" = '[]'
   check "config set hostProviders: bad" test "$(run config set hostProviders 'nohost' >/dev/null 2>&1; echo $?)" = 64
   run config set hostProviders 'Git.X.io=gitea' >/dev/null 2>&1
-  check "config set hostProviders: lowercased host" test "$(cfg .settings.hostProviders)" = '{"git.x.io":"gitea"}'
+  check "config set hostProviders: lowercased host" test "$(cfgc .settings.hostProviders)" = '{"git.x.io":"gitea"}'
   # every menu screen fits in 80 columns, even with long values and paths
   run config set sshOptions "$(printf -- '-o ServerAliveInterval=15 %.0s' 1 2 3 4 5 6)" >/dev/null 2>&1
   run config set pruneDirs "$(printf 'node_modules%s ' 1 2 3 4 5 6 7 8)" >/dev/null 2>&1
@@ -661,15 +740,11 @@ EOF
   out=$(plain_menu c ^ m '\n' ^ x '\n' ^ e '\n' ^ 0 ^ s '\n' ^ 0)
   check "menu: fits in 80 columns"      test "$(widest "$out")" -le 80
   check "menu: long values are cut"     has 'sshOptions' "$out"
+}
 
+part_menu_select() {
   # --- select sources, built-in picker
-  export REPO_MANAGER_HOME=$S/pickapp
-  for n in a b c; do
-    git init -q "$S/pick/$n/r$n"
-    run source add "$n" "$S/pick/$n" >/dev/null 2>&1
-  done
-  run source disable c >/dev/null 2>&1
-  before=$(cksum <"$REPO_MANAGER_HOME/config.json")
+  pick_sources pickapp
   out=$(plain_menu 0)
   check "select: starts with all enabled" status_is 'all enabled (2)' "$out"
   out=$(plain_menu s '2\n' ^ 8 ^ 0)
@@ -700,7 +775,9 @@ EOF
   mkdir "$S/pick/d"
   out=$(plain_menu s '2\n' ^ a "$S/pick/d\n" '\n' '\n' ^ 0)
   check "select: a new source joins it" status_is 'Sources: b, d' "$out"
+}
 
+part_menu_enable() {
   # --- e saves which sources are enabled
   export REPO_MANAGER_HOME=$S/enableapp
   for n in a b c; do
@@ -717,7 +794,9 @@ EOF
   check "enable: empty keeps it"        test "$(enabled_list)" = "b c"
   out=$(plain_menu e 'a\n' ^ 0)
   check "enable: a enables all"         test "$(enabled_list)" = "a b c"
+}
 
+part_menu_rescan() {
   # --- r finds repositories added to or removed from a source after state was written
   export REPO_MANAGER_HOME=$S/scanapp
   git init -q "$S/scan/old"
@@ -745,72 +824,119 @@ EOF
   for title in Fetch Pull Push Sync Status 'Last commit' Report List 'Show sources'; do
     check "keys: still there: $title"   test "$(heads "$title" "$out")" = 1
   done
+}
 
-  # --- fzf that passes the check but then fails: fall back instead of stopping
-  mkdir "$S/fakebin"
-  printf '#!/bin/sh\ncase "$*" in *--filter*) exit 1 ;; esac\nexit 3\n' >"$S/fakebin/fzf"
-  chmod +x "$S/fakebin/fzf"
-  out=$(PATH=$S/fakebin:$PATH menu ^ 0)
-  check "fzf fails: exit 0"             test $? = 0
-  check "fzf fails: built-in menu"      test "$(items "$out")" = 17
+# fzf parts need a usable fzf too
 
+part_fzf_menu() {
   # --- real fzf, with options like the ones people set globally
-  MY_FZF='--style full --height 75% --layout reverse --multi --border'
-  if command -v fzf >/dev/null && { rc=0; FZF_DEFAULT_OPTS=$MY_FZF fzf --no-input --filter=x </dev/null >/dev/null 2>&1 || rc=$?; (( rc != 2 )); }; then
-    fzf_menu() { FZF_DEFAULT_OPTS=$MY_FZF menu '@Repo Manager' "$@"; }
-    export REPO_MANAGER_HOME=$S/fzfapp
-    for n in a b c; do run source add "$n" "$S/pick/$n" >/dev/null 2>&1; done
-    run source disable c >/dev/null 2>&1
-    before=$(cksum <"$REPO_MANAGER_HOME/config.json")
-    out=$(fzf_menu 5 '@Repo Manager' 0)
-    check "fzf: exit 0"                  test $? = 0
-    check "fzf: number key runs at once" test "$(heads Status "$out")" = 1
-    check "fzf: back in fzf afterwards"  test "$(tr -d '\r' <<<"$out" | grep -c 'Repo Manager')" -ge 2
-    check "fzf: no printed menu"         test "$(items "$out")" = 0
-    out=$(fzf_menu '\x1b[B' '\r' '@Repo Manager' 0)
-    check "fzf: arrow and Enter pick"    test "$(heads Pull "$out")" = 1
-    out=$(fzf_menu '\x1b')
-    check "fzf: Esc exits"               test $? = 0
-    check "fzf: Esc runs nothing"        test "$(heads Fetch "$out")" = 0
-    fzf_menu q >/dev/null
-    check "fzf: q exits"                 test $? = 0
-    out=$(fzf_menu d '@Repo Manager' 0)
-    check "fzf: letter keys work"        has 'Dry run: on' "$out"
-    out=$(fzf_menu c '@Settings' 2 '\x15' '9\r' '@Settings' '\x1b' '@Repo Manager' 0)
-    check "fzf: settings in fzf"         test "$(jq .settings.jobs "$REPO_MANAGER_HOME/config.json")" = 9
-    check "fzf: settings, no printed list" test "$(items "$out")" = 0
-    MENU_OPTS=(--color always)
-    out=$(fzf_menu c '@Settings' '\x1b' '@Repo Manager' 0)
-    MENU_OPTS=()
-    check "fzf: setting names are colored" grep -qE $'\x1b\\[[0-9;]*36[0-9;]*m(\x1b\\[[0-9;]*m)*networkTimeoutSeconds' <<<"$out"
-    run config set jobs 16 >/dev/null 2>&1
-    before=$(cksum <"$REPO_MANAGER_HOME/config.json")
-    out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' '@Repo Manager' 8 '@Repo Manager' 0)
-    check "fzf: enabled are preselected" status_is 'Sources: a' "$out"
-    check "fzf: runs on the selection"   has /pick/a/ra "$out"
-    check "fzf: not on the others"       hasnt /pick/b/rb "$out"
-    out=$(fzf_menu s '@Select sources' '\t' '\r' '@Repo Manager' s '@Select sources' '\r' '@Repo Manager' 0)
-    check "fzf: current ones preselected" status_is 'Sources: b' "$out"
-    out=$(fzf_menu s '@Select sources' '\x1b' '@Repo Manager' 0)
-    check "fzf: Esc keeps the selection" status_is 'all enabled (2)' "$out"
-    out=$(fzf_menu s '@Select sources' '\x01' '\r' '@Repo Manager' 0)
-    check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
-    check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
-    run config set fzfLayout split >/dev/null 2>&1
-    out=$(fzf_menu 8 '@finished, exit code' 0)
-    check "fzf split: output beside the menu" has '(finished, exit code 0)' "$out"
-    check "fzf split: no printed menu"   test "$(items "$out")" = 0
-    out=$(fzf_menu '\x1b[B' '\x1b[B' '\r' '@finished, exit code' 0)
-    check "fzf split: Enter runs the item" has 'Push  (repo-manager.sh push)' "$out"
-    check "fzf split: Enter, no usage"   hasnt 'USAGE' "$out"
-    out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
-    check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
-  else
-    echo "skip  fzf menu checks (no usable fzf)"
-  fi
-else
-  echo "skip  menu checks (no python3)"
+  pick_sources fzfapp
+  out=$(fzf_menu 5 '@Repo Manager' 0)
+  check "fzf: exit 0"                  test $? = 0
+  check "fzf: number key runs at once" test "$(heads Status "$out")" = 1
+  check "fzf: back in fzf afterwards"  test "$(tr -d '\r' <<<"$out" | grep -c 'Repo Manager')" -ge 2
+  check "fzf: no printed menu"         test "$(items "$out")" = 0
+  out=$(fzf_menu '\x1b[B' '\r' '@Repo Manager' 0)
+  check "fzf: arrow and Enter pick"    test "$(heads Pull "$out")" = 1
+  out=$(fzf_menu '\x1b')
+  check "fzf: Esc exits"               test $? = 0
+  check "fzf: Esc runs nothing"        test "$(heads Fetch "$out")" = 0
+  fzf_menu q >/dev/null
+  check "fzf: q exits"                 test $? = 0
+  out=$(fzf_menu d '@Repo Manager' 0)
+  check "fzf: letter keys work"        has 'Dry run: on' "$out"
+}
+
+part_fzf_settings() {
+  # --- real fzf: the settings screen
+  pick_sources fzfapp
+  out=$(fzf_menu c '@Settings' 2 '\x15' '9\r' '@Settings' '\x1b' '@Repo Manager' 0)
+  check "fzf: settings in fzf"         test "$(jq .settings.jobs "$REPO_MANAGER_HOME/config.json")" = 9
+  check "fzf: settings, no printed list" test "$(items "$out")" = 0
+  MENU_OPTS=(--color always)
+  out=$(fzf_menu c '@Settings' '\x1b' '@Repo Manager' 0)
+  MENU_OPTS=()
+  check "fzf: setting names are colored" grep -qE $'\x1b\\[[0-9;]*36[0-9;]*m(\x1b\\[[0-9;]*m)*networkTimeoutSeconds' <<<"$out"
+}
+
+part_fzf_select() {
+  # --- real fzf: selecting sources
+  pick_sources fzfapp
+  out=$(fzf_menu s '@Select sources' '\x1b[B' '\t' '\r' '@Repo Manager' 8 '@Repo Manager' 0)
+  check "fzf: enabled are preselected" status_is 'Sources: a' "$out"
+  check "fzf: runs on the selection"   has /pick/a/ra "$out"
+  check "fzf: not on the others"       hasnt /pick/b/rb "$out"
+  out=$(fzf_menu s '@Select sources' '\t' '\r' '@Repo Manager' s '@Select sources' '\r' '@Repo Manager' 0)
+  check "fzf: current ones preselected" status_is 'Sources: b' "$out"
+  check "fzf: selecting saves nothing" test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+}
+
+part_fzf_select_keys() {
+  # --- real fzf: Esc and Ctrl-A while selecting sources
+  pick_sources fzfapp
+  out=$(fzf_menu s '@Select sources' '\x1b' '@Repo Manager' 0)
+  check "fzf: Esc keeps the selection" status_is 'all enabled (2)' "$out"
+  out=$(fzf_menu s '@Select sources' '\x01' '\r' '@Repo Manager' 0)
+  check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
+  check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
+}
+
+part_fzf_split() {
+  # --- real fzf: the split layout
+  pick_sources fzfapp
+  run config set fzfLayout split >/dev/null 2>&1
+  out=$(fzf_menu 8 '@finished, exit code' 0)
+  check "fzf split: output beside the menu" has '(finished, exit code 0)' "$out"
+  check "fzf split: no printed menu"   test "$(items "$out")" = 0
+  out=$(fzf_menu '\x1b[B' '\x1b[B' '\r' '@finished, exit code' 0)
+  check "fzf split: Enter runs the item" has 'Push  (repo-manager.sh push)' "$out"
+  check "fzf split: Enter, no usage"   hasnt 'USAGE' "$out"
+  out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
+  check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
+}
+
+# --- run them: "test-regressions.sh [PART...]", all by default; the slowest first
+PARTS=("$@")
+if (( ! $# )); then
+  PARTS=(menu_settings fzf_select fzf_select_keys menu_add_cancel menu_select fzf_menu fzf_settings queue menu_add menu_keys network fzf_split menu_rescan
+         menu_fzf_fallback split menu_enable selfupdate git report paths completion)
+  for p in $(compgen -A function part_); do
+    if [[ " ${PARTS[*]} " != *" ${p#part_} "* ]]; then echo "FAIL  $p is not in PARTS"; fails=$((fails + 1)); fi
+  done
 fi
+for p in "${PARTS[@]}"; do
+  if ! declare -F "part_$p" >/dev/null; then echo "no such part: $p"; exit 64; fi
+done
+export TERM=xterm-256color
+no_python=0 no_fzf=0 started=()
+if ! command -v python3 >/dev/null; then no_python=1; echo "skip  menu checks (no python3)"
+elif ! has_fzf; then no_fzf=1; echo "skip  fzf menu checks (no usable fzf)"
+fi
+max=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2) # not more: the menu checks depend on timing
+running=0
+BASE=$S
+for p in "${PARTS[@]}"; do
+  case $p in
+    menu_*) if (( no_python )); then continue; fi ;;
+    fzf_*) if (( no_python || no_fzf )); then continue; fi ;;
+  esac
+  if (( running >= max )); then wait -n; running=$((running - 1)); fi
+  (
+    mkdir "$BASE/$p" && cp -- "$BASE/.gitconfig" "$BASE/$p/" || exit 1
+    S=$BASE/$p
+    export HOME=$S REPO_MANAGER_HOME=$S/home TMPDIR=$S
+    "part_$p"
+    echo "$fails" >"$BASE/$p.fails"
+  ) </dev/null >"$BASE/$p.log" 2>&1 &
+  running=$((running + 1))
+  started+=("$p")
+done
+wait
+for p in "${started[@]}"; do
+  cat -- "$BASE/$p.log"
+  if [[ ! -e $BASE/$p.fails ]]; then echo "FAIL  $p stopped early"; fails=$((fails + 1))
+  else fails=$((fails + $(<"$BASE/$p.fails"))); fi
+done
 
 echo
 if (( fails )); then echo "$fails check(s) failed"; exit 1; fi

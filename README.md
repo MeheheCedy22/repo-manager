@@ -135,7 +135,7 @@ Old v1 config files are migrated automatically; a backup is kept as `config.json
 
 ```sh
 bash -n repo-manager.sh && shellcheck repo-manager.sh test-regressions.sh
-bash test-regressions.sh   # sandboxed; the menu checks need python3
+bash test-regressions.sh   # sandboxed; the menu checks need python3 (add part names, e.g. "git report", to run only those)
 ```
 
 See [AGENTS.md](AGENTS.md) for architecture, conventions and the hard rules every change must follow.
