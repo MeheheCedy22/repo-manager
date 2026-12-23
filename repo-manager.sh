@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.6.1"
+readonly VERSION="2.6.2"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -650,7 +650,7 @@ discover_repos() {
 # ------------------------------------------------------------------ remote url / provider
 detect_provider() { # host -> sets W_PROVIDER (no subshell: it runs once per repo)
   local h=${1,,}
-  if [[ -n ${HOST_PROVIDERS[$h]:-} ]]; then W_PROVIDER=${HOST_PROVIDERS[$h]}; return 0; fi
+  if [[ -n $h && -n ${HOST_PROVIDERS[$h]:-} ]]; then W_PROVIDER=${HOST_PROVIDERS[$h]}; return 0; fi
   case $h in
     "") W_PROVIDER=none ;;
     local) W_PROVIDER=local ;;
@@ -781,7 +781,7 @@ classify_git_error() { # rc output -> short human reason
 # ------------------------------------------------------------------ worker (one per repository, runs in a subshell)
 W_PATH="" W_REL="" W_SOURCE="" W_BR="" W_EV="" W_RO="" W_BODY=""
 W_HOST="" W_PROTO="" W_PROVIDER="" W_REMOTEURL="" W_CUR=""
-W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_BW=0
+W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_BW=0 W_STALE=1
 W_REMOTES=()
 W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
 declare -A W_ONCE=() W_HELD=()
@@ -810,26 +810,37 @@ w_event_once() { # key level branch action message
   w_event "$@"
 }
 
-w_init() {
-  local out r first="" url=""
+REMOTES=() REMOTE_URL=""
+read_remotes() { # file with "git remote -v" -> REMOTES (names), REMOTE_URL (fetch URL of origin, or else of the first one)
+  local line name url first=""
+  REMOTES=() REMOTE_URL=""
+  while IFS= read -r line; do
+    name=${line%%$'\t'*} url=${line#*$'\t'}
+    if [[ $url == *" (push)" ]]; then continue; fi
+    REMOTES+=("$name")
+    if [[ $url == *" (fetch)"* ]]; then url=${url% (fetch)*}; else url=$name; fi # no URL set: git uses the name
+    if [[ -z $first || $name == origin ]]; then first=$name REMOTE_URL=$url; fi
+  done <"$1"
+}
+
+w_init() { # file with "git remote -v" (written here if missing)
+  local out
   if ! out=$(git -C "$W_PATH" rev-parse --absolute-git-dir 2>&1); then
     W_VALID=false
     w_event error "" init "not a usable git repository: ${out%%$'\n'*}"
     return 1
   fi
   W_CUR=$(git -C "$W_PATH" symbolic-ref --short -q HEAD 2>/dev/null) || W_CUR="(detached)"
-  mapfile -t W_REMOTES < <(git -C "$W_PATH" remote 2>/dev/null)
-  for r in "${W_REMOTES[@]}"; do
-    if [[ -z $first ]]; then first=$r; fi
-    if [[ $r == origin ]]; then first=origin; break; fi
-  done
-  if [[ -n $first ]]; then url=$(git -C "$W_PATH" remote get-url "$first" 2>/dev/null || true); fi
-  W_REMOTEURL=$url
-  parse_remote_url "$url"
+  # cmd_repos already ran "git remote -v" to size the columns, except for --json
+  if [[ ! -e $1 ]]; then git -C "$W_PATH" remote -v >"$1" 2>/dev/null; fi
+  read_remotes "$1"
+  W_REMOTES=("${REMOTES[@]}") W_REMOTEURL=$REMOTE_URL
+  parse_remote_url "$REMOTE_URL"
   return 0
 }
 
-w_snapshot() { # fills the W_* branch arrays from refs/heads
+w_snapshot() { # fills the W_* branch arrays from refs/heads, unless nothing moved a ref since the last time (W_STALE)
+  if (( ! W_STALE )); then return 0; fi
   W_NAME=() W_UP=() W_UPS=() W_REMOTE=() W_RREF=() W_AHEAD=() W_BEHIND=() W_GONE=() W_WT=()
   local out ref up ups remote rref track wt ahead behind gone
   local re_a='ahead ([0-9]+)' re_b='behind ([0-9]+)'
@@ -837,6 +848,7 @@ w_snapshot() { # fills the W_* branch arrays from refs/heads
     w_event error "" snapshot "cannot read branches: ${out%%$'\n'*}"
     return 1
   fi
+  W_STALE=0
   : >"$W_BR"
   if [[ -z $out ]]; then return 0; fi
   while IFS=$'\x1f' read -r ref up ups remote rref track wt; do
@@ -871,14 +883,23 @@ w_remote_only() { # remote-tracking branches that have no local branch tracking 
   done <<<"$refs"
 }
 
-w_block_reason() { # worktree path -> prints why we must not touch it (nothing if it is safe)
-  local wt=$1 f p n
-  for f in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply; do
-    p=$(git -C "$wt" rev-parse --git-path "$f" 2>/dev/null) || continue
+w_operation() { # worktree path -> prints the operation in progress there, if any
+  local wt=$1 p i
+  local -a ops=(MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG rebase-merge rebase-apply) args=() paths=()
+  for p in "${ops[@]}"; do args+=(--git-path "$p"); done
+  mapfile -t paths < <(git -C "$wt" rev-parse "${args[@]}" 2>/dev/null)
+  for i in "${!paths[@]}"; do
+    p=${paths[i]}
     if [[ $p != /* ]]; then p=$wt/$p; fi
-    if [[ -e $p ]]; then printf 'operation in progress (%s)' "$f"; return 0; fi
+    if [[ -e $p ]]; then printf 'operation in progress (%s)' "${ops[i]}"; return 0; fi
   done
-  n=$(git -C "$wt" status --porcelain --untracked-files=no 2>/dev/null | wc -l)
+}
+
+w_block_reason() { # worktree path -> prints why we must not touch it (nothing if it is safe)
+  local n
+  n=$(w_operation "$1")
+  if [[ -n $n ]]; then printf '%s' "$n"; return 0; fi
+  n=$(git -C "$1" status --porcelain --untracked-files=no 2>/dev/null | wc -l)
   n=${n//[[:space:]]/}
   if (( n > 0 )); then printf '%s uncommitted change(s)' "$n"; fi
   return 0
@@ -947,8 +968,7 @@ w_report_branches() { # mode: all | problems
 }
 
 w_pull() {
-  local i n wt reason out behind
-  w_find_held
+  local i n wt reason out behind held=0
   for i in "${!W_NAME[@]}"; do
     n=${W_NAME[$i]} behind=${W_BEHIND[$i]} wt=${W_WT[$i]}
     if [[ -z ${W_UP[$i]} ]] || (( W_GONE[i] || behind == 0 )); then continue; fi
@@ -956,6 +976,7 @@ w_pull() {
       w_event_once "div:$n" warn "$n" pull "diverged ($SYM_UP${W_AHEAD[$i]} $SYM_DN$behind): needs manual merge/rebase; skipped"
       continue
     fi
+    if (( ! held )); then w_find_held; held=1; fi # only once something can be pulled
     if [[ -n ${W_HELD[$n]:-} ]]; then
       w_event warn "$n" pull "skipped, rebase or bisect in progress in ${W_HELD[$n]}"
       continue
@@ -967,6 +988,7 @@ w_pull() {
         continue
       fi
       if (( DRY_RUN )); then w_event plan "$n" pull "would fast-forward $SYM_DN$behind"; continue; fi
+      W_STALE=1
       if out=$(git -C "$wt" merge --ff-only --quiet "${W_UP[$i]}" 2>&1); then
         w_event act "$n" pull "fast-forwarded $SYM_DN$behind"
       else
@@ -974,6 +996,7 @@ w_pull() {
       fi
     else # not checked out anywhere: move the ref only, working trees untouched
       if (( DRY_RUN )); then w_event plan "$n" pull "would fast-forward $SYM_DN$behind"; continue; fi
+      W_STALE=1
       if out=$(git -C "$W_PATH" fetch --quiet --recurse-submodules=no . "${W_UP[$i]}:refs/heads/$n" 2>&1); then
         w_event act "$n" pull "fast-forwarded $SYM_DN$behind (branch not checked out)"
       else
@@ -997,6 +1020,7 @@ w_push() {
       continue
     fi
     if (( DRY_RUN )); then w_event plan "$n" push "would push $SYM_UP$ahead to ${W_UPS[$i]}"; continue; fi
+    W_STALE=1
     git_net push --quiet --recurse-submodules=no "$remote" "refs/heads/$n:$rref"
     if (( NET_RC == 0 )); then
       w_event act "$n" push "pushed $SYM_UP$ahead to ${W_UPS[$i]}"
@@ -1018,8 +1042,8 @@ w_status() {
     if [[ $line == '??'* ]]; then untracked=$((untracked + 1)); else dirty=$((dirty + 1)); fi
   done <<<"$out"
   W_DIRTY=$dirty W_UNTRACKED=$untracked
-  reason=$(w_block_reason "$W_PATH")
-  if [[ $reason == operation* ]]; then w_event warn "" status "$reason"; fi
+  reason=$(w_operation "$W_PATH")
+  if [[ -n $reason ]]; then w_event warn "" status "$reason"; fi
   if (( dirty > 0 )); then w_event warn "" status "$dirty uncommitted change(s) on $W_CUR"; fi
   if (( untracked > 0 )); then w_event info "" status "$untracked untracked file(s)"; fi
   w_report_branches all
@@ -1028,27 +1052,22 @@ w_status() {
 
 w_log() {
   local out
-  if ! git -C "$W_PATH" rev-parse --verify -q HEAD >/dev/null 2>&1; then
-    w_event out "" log "no commits yet"
-    return 0
-  fi
   local h d a m
   if out=$(git -C "$W_PATH" log -1 --date=short --pretty=format:'%h%x1f%ad%x1f%an%x1f%s' 2>&1); then
     IFS=$'\x1f' read -r h d a m <<<"$out"
     m=${m//[$'\t\r\n']/ }
     w_event out "" log "$h $d $a: $m" "$C_YEL$h$C_RST $C_GRN$d$C_RST $C_CYN$a$C_RST: $m"
+  elif ! git -C "$W_PATH" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+    w_event out "" log "no commits yet"
   else
     w_event error "" log "git log failed: ${out%%$'\n'*}"
   fi
 }
 
 remote_meta() { # file with "git remote -v" -> META_LABEL, META_PROTO of the remote w_init picks; only sizes columns
-  local name url first="" furl="" W_HOST W_PROTO W_PROVIDER # local: parse_remote_url leaves the parent's W_* alone
-  while read -r name url _; do
-    if [[ -z $first || $name == origin ]]; then first=$name furl=$url; fi
-    if [[ $name == origin ]]; then break; fi
-  done <"$1"
-  parse_remote_url "$furl"
+  local W_HOST W_PROTO W_PROVIDER # parse_remote_url leaves the parent's W_* alone
+  read_remotes "$1"
+  parse_remote_url "$REMOTE_URL"
   META_LABEL=$W_PROVIDER META_PROTO=$W_PROTO
   if [[ $W_PROVIDER == other ]]; then META_LABEL=$W_HOST; fi
 }
@@ -1105,7 +1124,7 @@ process_repo() { # idx path source rel
   : >"$W_BR"; : >"$W_EV"; : >"$W_RO"; : >"$W_BODY"
   W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_ONCE=()
 
-  if ! w_init; then
+  if ! w_init "$TMP/$idx.rv"; then
     w_finalize "$idx"
     return 0
   fi

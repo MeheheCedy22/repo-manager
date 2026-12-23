@@ -510,6 +510,12 @@ part_network() {
   git init -q "$S/meta/c"
   out=$(run status -p "$S/meta" 2>/dev/null)
   check "repo lines: inner columns line up" test "$(grep '\[' <<<"$out" | awk -F'·' '{ print length($1) "," length($2) }' | sort -u | wc -l)" = 1
+
+  # --- a remote without a URL (git shows its name instead) is listed and lines up like the others
+  git init -q "$S/nourl/r"; git -C "$S/nourl/r" config remote.x.fetch '+refs/heads/*:refs/remotes/x/*'
+  git init -q "$S/nourl/s"; git -C "$S/nourl/s" remote add origin '/no such/dir.git'
+  out=$(run status -p "$S/nourl" --json 2>/dev/null)
+  check "remotes: no URL, URL with spaces" test "$(jq -r '[.repos[].remote] | join("|")' <<<"$out")" = 'x|/no such/dir.git'
 }
 
 part_selfupdate() {
