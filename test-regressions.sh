@@ -279,6 +279,10 @@ part_paths() {
   check "config: relative exclusion"    test "$(grep -c hidden <<<"$out")" = 0
   out=$(cd / && run source list 2>&1)
   check "config: elsewhere it is missing" grep -q 'rel .*missing' <<<"$out"
+  jq -n --arg p "$S/handrepos" '{version: 2, settings: {pruneDirs: "x"}, sources: [{name: "ok", path: $p}]}' >"$REPO_MANAGER_HOME/config.json"
+  out=$(run list 2>&1)
+  check "config: wrong type is a warning" grep -q 'warning: config: ' <<<"$out"
+  check "config: the rest still applies" grep -q '^ok ' <<<"$out"
 
   cd "$S/rel" || exit 1
   check "relative REPO_MANAGER_HOME"    test "$(REPO_MANAGER_HOME=./relhome run config path)" = "$S/rel/relhome/config.json"

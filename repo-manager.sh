@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.6.0"
+readonly VERSION="2.6.1"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -437,15 +437,34 @@ migrate_v1_config() {
     | .exclusions = ($old.ExceptedRepos | lst | map(select(type == "string" and length > 0)) | unique)'
 }
 
-config_ensure() {
+CFG=()
+config_ensure() { # checks config.json (created or migrated if needed) -> CFG: the settings, then tagged lines (P X S H, E = error) for load_config
+  local out
   if [[ ! -e $CONFIG_FILE ]]; then
     default_config >"$CONFIG_FILE" || die "cannot write $CONFIG_FILE"
   fi
-  jq -e . "$CONFIG_FILE" >/dev/null 2>&1 || die "config is not valid JSON: $CONFIG_FILE"
-  if jq -e '(.version // 0) < 2' "$CONFIG_FILE" >/dev/null; then migrate_v1_config; fi
-  jq -e '((.settings // {}) | type == "object") and ((.sources // []) | type == "array")
-         and ((.exclusions // []) | type == "array")' "$CONFIG_FILE" >/dev/null 2>&1 ||
-    die "config has an invalid structure (settings/sources/exclusions): $CONFIG_FILE"
+  # one jq for everything: this runs for every command and every time the menu is drawn
+  out=$(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" --argjson p "$DEF_PRUNE" '
+    if . == null or . == false then "invalid"
+    elif (try ((.version // 0) < 2) catch false) then "v1"
+    elif (try (((.settings // {}) | type == "object") and ((.sources // []) | type == "array")
+               and ((.exclusions // []) | type == "array")) catch false) | not then "structure"
+    else "ok",
+      ((.settings // {}) | (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
+        (.includeNestedRepos // false), (.sshOptions // $s), (.selfUpdate != false), (.useFzf != false),
+        (if .fzfLayout == "split" then "split" else "list" end), (.commandQueue == true), (.queueDelaySeconds // 3) | tostring),
+      (try ((.settings.pruneDirs // $p) | .[] | "P\(.)") catch "E\(.)"),
+      ((.exclusions // [])[] | select(type == "string" and length > 0) | "X" + .),
+      (try ((.sources // [])[] | "S" + ([ .name, .path, ((.maxDepth // null) | tostring), (.enabled != false | tostring) ] | @tsv)) catch "E\(.)"),
+      (try ((.settings.hostProviders // {}) | to_entries[] | "H" + ([.key, (.value | tostring)] | @tsv)) catch "E\(.)")
+    end' "$CONFIG_FILE" 2>/dev/null) || out=invalid
+  mapfile -t CFG <<<"$out"
+  case ${CFG[0]} in
+    ok) CFG=("${CFG[@]:1}") ;;
+    v1) migrate_v1_config; config_ensure ;;
+    structure) die "config has an invalid structure (settings/sources/exclusions): $CONFIG_FILE" ;;
+    *) die "config is not valid JSON: $CONFIG_FILE" ;;
+  esac
 }
 
 state_ensure() {
@@ -463,49 +482,43 @@ state_ensure() {
 }
 
 load_config() {
-  local -a v=()
-  local h p i
+  local l h p i
   config_ensure
-  mapfile -t v < <(jq -r --argjson d "$DEF_DEPTH" --argjson j "$DEF_JOBS" --argjson t "$DEF_TIMEOUT" --arg s "$DEF_SSH_OPTS" '
-    (.settings // {}) | [ (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
-                          (.includeNestedRepos // false), (.sshOptions // $s),
-                          (if .selfUpdate == false then "false" else "true" end),
-                          (if .useFzf == false then "false" else "true" end),
-                          (if .fzfLayout == "split" then "split" else "list" end),
-                          (.commandQueue == true), (.queueDelaySeconds // 3) ] | .[] | tostring' "$CONFIG_FILE")
-  DEPTH=${v[0]} JOBS=${v[1]} NET_TIMEOUT=${v[2]} SSH_OPTS=${v[4]}
+  DEPTH=${CFG[0]} JOBS=${CFG[1]} NET_TIMEOUT=${CFG[2]} SSH_OPTS=${CFG[4]}
   in_range "$DEPTH" 0 20 || die "config: settings.maxDepth must be an integer 0-20"
   in_range "$JOBS" 1 64 || die "config: settings.jobs must be an integer 1-64"
   in_range "$NET_TIMEOUT" 5 86400 || die "config: settings.networkTimeoutSeconds must be an integer >= 5"
   INCLUDE_NESTED=0
-  if [[ ${v[3]} == true ]]; then INCLUDE_NESTED=1; fi
+  if [[ ${CFG[3]} == true ]]; then INCLUDE_NESTED=1; fi
   SELF_UPDATE=1
-  if [[ ${v[5]} == false ]]; then SELF_UPDATE=0; fi
+  if [[ ${CFG[5]} == false ]]; then SELF_UPDATE=0; fi
   USE_FZF=1
-  if [[ ${v[6]} == false ]]; then USE_FZF=0; fi
-  FZF_LAYOUT=${v[7]}
+  if [[ ${CFG[6]} == false ]]; then USE_FZF=0; fi
+  FZF_LAYOUT=${CFG[7]}
   QUEUE=0
-  if [[ ${v[8]} == true ]]; then QUEUE=1; fi
-  QUEUE_DELAY=${v[9]}
+  if [[ ${CFG[8]} == true ]]; then QUEUE=1; fi
+  QUEUE_DELAY=${CFG[9]}
   in_range "$QUEUE_DELAY" 0 60 || die "config: settings.queueDelaySeconds must be an integer 0-60"
 
   if [[ -n $OPT_JOBS ]]; then JOBS=$OPT_JOBS; fi
 
-  mapfile -t PRUNE_DIRS < <(jq -r --argjson d "$DEF_PRUNE" '(.settings.pruneDirs // $d) | .[]' "$CONFIG_FILE")
-  mapfile -t EXCLUSIONS < <(jq -r '(.exclusions // []) | .[] | select(type == "string" and length > 0)' "$CONFIG_FILE")
+  PRUNE_DIRS=() EXCLUSIONS=() SRC_LINES=() HOST_PROVIDERS=()
+  for l in "${CFG[@]:10}"; do
+    case $l in
+      P*) PRUNE_DIRS+=("${l:1}") ;;
+      X*) EXCLUSIONS+=("${l:1}") ;;
+      S*) SRC_LINES+=("${l:1}") ;;
+      H*) IFS=$'\t' read -r h p <<<"${l:1}"
+          if [[ -n $h ]]; then HOST_PROVIDERS[${h,,}]=$p; fi ;;
+      E*) warn "config: ${l:1}" ;; # a value of the wrong type: the rest still applies
+    esac
+  done
   for i in "${!EXCLUSIONS[@]}"; do # hand-edited paths, which could never match while relative
     # shellcheck disable=SC2088  # matching a literal "~", not expanding it
     case ${EXCLUSIONS[i]} in
       ./*|../*|"~"|"~/"*) EXCLUSIONS[i]=$(fullpath "${EXCLUSIONS[i]}") ;;
     esac
   done
-  mapfile -t SRC_LINES < <(jq -r '(.sources // []) | .[]
-      | [ .name, .path, ((.maxDepth // null) | tostring), (if .enabled == false then "false" else "true" end) ] | @tsv' "$CONFIG_FILE")
-
-  HOST_PROVIDERS=()
-  while IFS=$'\t' read -r h p; do
-    if [[ -n $h ]]; then HOST_PROVIDERS[${h,,}]=$p; fi
-  done < <(jq -r '(.settings.hostProviders // {}) | to_entries[] | [.key, (.value | tostring)] | @tsv' "$CONFIG_FILE")
 }
 
 # ------------------------------------------------------------------ discovery
