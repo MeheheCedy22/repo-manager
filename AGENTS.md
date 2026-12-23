@@ -4,7 +4,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.6.2). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
+- `repo-manager.sh` - the whole tool (single file, v2.6.3). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected. The checks are grouped in `part_*` functions that run in parallel, each with its own `$S`, `HOME` and process, so a part must set up everything it uses; add new parts to `PARTS`. `bash test-regressions.sh PART...` runs only those.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
@@ -47,8 +47,8 @@ Exit codes: 0 ok, 1 fatal, 2 finished with per-repo errors, 3 lock held, 64 usag
 
 ## Architecture
 
-- **Parent** (`cmd_repos`): load config -> `resolve_roots` -> `discover_repos` -> launch one background subshell worker per repo, capped at `$JOBS` with `wait -n` -> stream results in sorted order via `flush_ready` -> merge `results.json` into state -> summary -> exit code.
-- **Worker** (`process_repo`, globals prefixed `W_`): runs `w_init`, then per command `w_fetch`, `w_snapshot`, `w_pull`, `w_push`, `w_status`, `w_log`, then `w_finalize`. Each worker writes `$TMP/<idx>.{out,status,json,ev,br,ro}`; the parent never parses worker stdout.
+- **Parent** (`cmd_repos`): load config -> `resolve_roots` -> `discover_repos` -> launch one background subshell worker per repo, capped at `$JOBS` with `wait -n` -> stream results in sorted order via `flush_ready` -> turn the workers' records into `results.json` with one `jq` (`results_json`) -> merge it into state -> summary -> exit code.
+- **Worker** (`process_repo`, globals prefixed `W_`): runs `w_init`, then per command `w_fetch`, `w_snapshot`, `w_pull`, `w_push`, `w_status`, `w_log`, then `w_finalize`. Each worker keeps its events, branches and screen lines in variables and writes `$TMP/<idx>.{rec,out,status}` at the end, `status` last (without it the worker counts as crashed); the parent never parses worker stdout. Workers start no process but `git`: they run once per repo, so every extra one is multiplied.
 - **Events** are the single source of truth: `level<TAB>branch<TAB>action<TAB>message`, with levels `info out plan act warn error`. Human output and JSON are both derived from them. Repo status = error > warn > changed > ok.
 - **Branch snapshot** comes from one `git for-each-ref` using `\x1f` as the field separator (branch names cannot contain control characters). Ahead/behind is parsed from `%(upstream:track,nobracket)`.
 - **Discovery**: `find ... -name .git -print0 -prune` with `-maxdepth depth+1`, prune list from config, then two passes: collect all roots, then drop nested repos, duplicates, linked worktrees (`.git` file whose gitdir matches `/worktrees/<name>`) and exclusions.

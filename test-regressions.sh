@@ -218,6 +218,17 @@ part_git() {
   check "args: unknown option is rejected" test $? = 64
   run status --path="$S/dry" -d 1 >/dev/null 2>&1
   check "args: --opt=value form works"  test $? = 0
+
+  # --- a worker that dies is reported as an error, and the other repositories are not affected
+  git init -q "$S/crash/a"
+  git init -q "$S/crash/b"
+  mkdir "$S/crashbin"
+  # shellcheck disable=SC2016 # expanded by the fake git
+  printf '#!/usr/bin/env bash\ncase "$*" in *crash/a\ symbolic-ref*) kill -9 "$(ps -o ppid= -p $PPID | tr -d " ")" ;; esac\nexec "%s" "$@"\n' "$(command -v git)" >"$S/crashbin/git"
+  chmod +x "$S/crashbin/git"
+  out=$(PATH=$S/crashbin:$PATH run status -p "$S/crash" --json 2>/dev/null)
+  check "crash: exit 2"                 test $? = 2
+  check "crash: reported, others fine"  test "$(jq -c '[.repos[] | [.name, .status, .valid]]' <<<"$out")" = '[["a","error",false],["b","ok",true]]'
 }
 
 part_paths() {

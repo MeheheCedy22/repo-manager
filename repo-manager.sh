@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.6.2"
+readonly VERSION="2.6.3"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -779,7 +779,8 @@ classify_git_error() { # rc output -> short human reason
 }
 
 # ------------------------------------------------------------------ worker (one per repository, runs in a subshell)
-W_PATH="" W_REL="" W_SOURCE="" W_BR="" W_EV="" W_RO="" W_BODY=""
+W_PATH="" W_REL="" W_SOURCE="" W_STATUS=ok
+W_BR="" W_EV="" W_BODY="" W_RO=() # branch lines, event lines, screen lines, remote-only branches
 W_HOST="" W_PROTO="" W_PROVIDER="" W_REMOTEURL="" W_CUR=""
 W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_BW=0 W_STALE=1
 W_REMOTES=()
@@ -790,16 +791,22 @@ readonly FMT=$'%(refname)\x1f%(upstream)\x1f%(upstream:short)\x1f%(upstream:remo
 w_event() { # level branch action message [shown] ; levels: info out plan act warn error ; shown: colored text for the screen
   local level=$1 branch=$2 action=$3 msg=$4 shown=${5:-} col=''
   msg=${msg//[$'\t\r\n']/ }
-  printf '%s\t%s\t%s\t%s\n' "$level" "$branch" "$action" "$msg" >>"$W_EV"
+  W_EV+=$level$'\t'$branch$'\t'$action$'\t'$msg$'\n'
+  case $level in # error > warn > changed > ok
+    error) W_STATUS=error ;;
+    warn) if [[ $W_STATUS != error ]]; then W_STATUS=warn; fi ;;
+    act) if [[ $W_STATUS == ok ]]; then W_STATUS=changed; fi ;;
+  esac
   if [[ $level == info ]] && (( ! VERBOSE )); then return 0; fi
   case $level in
     act) col=$C_GRN ;; plan) col=$C_DRY ;; warn) col=$C_YEL ;; error) col=$C_RED ;; info) col=$C_DIM ;;
   esac
   if [[ -n $branch ]]; then
-    printf '    %-*s %s%s%s\n' "$W_BW" "$branch" "$col" "$msg" "$C_RST" >>"$W_BODY"
+    printf -v shown '%-*s %s%s%s' "$W_BW" "$branch" "$col" "$msg" "$C_RST"
   else
-    printf '    %s%s%s\n' "$col" "${shown:-$msg}" "$C_RST" >>"$W_BODY"
+    shown=$col${shown:-$msg}$C_RST
   fi
+  W_BODY+="    $shown"$'\n'
 }
 
 w_event_once() { # key level branch action message
@@ -849,7 +856,7 @@ w_snapshot() { # fills the W_* branch arrays from refs/heads, unless nothing mov
     return 1
   fi
   W_STALE=0
-  : >"$W_BR"
+  W_BR=""
   if [[ -z $out ]]; then return 0; fi
   while IFS=$'\x1f' read -r ref up ups remote rref track wt; do
     if [[ -z $ref ]]; then continue; fi
@@ -864,14 +871,14 @@ w_snapshot() { # fills the W_* branch arrays from refs/heads, unless nothing mov
     W_AHEAD+=("$ahead") W_BEHIND+=("$behind") W_GONE+=("$gone") W_WT+=("$wt")
     # branch column is as wide as the longest branch name in this repo
     if (( ${#W_NAME[-1]} > W_BW )); then W_BW=${#W_NAME[-1]}; fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${ref#refs/heads/}" "$ups" "$ahead" "$behind" "$gone" "$wt" >>"$W_BR"
+    W_BR+=${ref#refs/heads/}$'\t'$ups$'\t'$ahead$'\t'$behind$'\t'$gone$'\t'$wt$'\n'
   done <<<"$out"
   return 0
 }
 
 w_remote_only() { # remote-tracking branches that have no local branch tracking them
-  : >"$W_RO"
   local refs r i
+  W_RO=()
   local -A tracked=()
   refs=$(git -C "$W_PATH" for-each-ref --format='%(refname)' refs/remotes 2>/dev/null) || return 0
   for i in "${!W_NAME[@]}"; do
@@ -879,7 +886,7 @@ w_remote_only() { # remote-tracking branches that have no local branch tracking 
   done
   while IFS= read -r r; do
     if [[ -z $r || $r == refs/remotes/+([^/])/HEAD ]]; then continue; fi
-    if [[ -z ${tracked[$r]:-} ]]; then printf '%s\n' "${r#refs/remotes/}" >>"$W_RO"; fi
+    if [[ -z ${tracked[$r]:-} ]]; then W_RO+=("${r#refs/remotes/}"); fi
   done <<<"$refs"
 }
 
@@ -1047,7 +1054,7 @@ w_status() {
   if (( dirty > 0 )); then w_event warn "" status "$dirty uncommitted change(s) on $W_CUR"; fi
   if (( untracked > 0 )); then w_event info "" status "$untracked untracked file(s)"; fi
   w_report_branches all
-  if [[ -s $W_RO ]]; then w_event info "" remote-only "$(wc -l <"$W_RO" | tr -d ' ') remote-only branch(es): $(paste -sd' ' "$W_RO")"; fi
+  if (( ${#W_RO[@]} )); then w_event info "" remote-only "${#W_RO[@]} remote-only branch(es): ${W_RO[*]}"; fi
 }
 
 w_log() {
@@ -1072,47 +1079,46 @@ remote_meta() { # file with "git remote -v" -> META_LABEL, META_PROTO of the rem
   if [[ $W_PROVIDER == other ]]; then META_LABEL=$W_HOST; fi
 }
 
-w_finalize() { # writes <idx>.json, <idx>.status, <idx>.out
-  local idx=$1 status=ok sym col meta label
-  if grep -q '^error' "$W_EV"; then status=error
-  elif grep -q '^warn' "$W_EV"; then status=warn
-  elif grep -q '^act' "$W_EV"; then status=changed
-  fi
-  case $status in
+w_record() { # writes <idx>.rec for results_json: fields split by \x1f, then branches, events and remote-only branches split by \x1e
+  local ro=""
+  if (( ${#W_RO[@]} )); then printf -v ro '%s\n' "${W_RO[@]}"; fi
+  printf '%s\x1f' "$W_PATH" "$W_REL" "$W_SOURCE" "$W_STATUS" "$W_VALID" "$W_PROVIDER" "$W_HOST" "$W_PROTO" "$W_REMOTEURL" \
+    "$W_CUR" "$W_FETCHED" "$W_DIRTY" "$W_UNTRACKED" >"$TMP/$1.rec"
+  printf '\x1e%s\x1e%s\x1e%s\x1d\n' "$W_BR" "$W_EV" "$ro" >>"$TMP/$1.rec"
+}
+
+w_finalize() { # writes <idx>.rec, <idx>.out and, last, <idx>.status: without it the worker counts as crashed
+  local idx=$1 sym col meta label
+  case $W_STATUS in
     ok) sym=$SYM_OK col=$C_GRN ;; changed) sym=$SYM_CHG col=$C_CYN ;;
     warn) sym=$SYM_WARN col=$C_YEL ;; *) sym=$SYM_ERR col=$C_RED ;;
   esac
   label=$W_PROVIDER
   if [[ $label == other ]]; then label=$W_HOST; fi
-  meta=""
-  if [[ $W_VALID == true ]]; then printf -v meta '[%-*s %s %-*s %s %s]' "$PROV_W" "$label" "$SEP" "$PROTO_W" "$W_PROTO" "$SEP" "$W_CUR"; fi
-  {
-    if [[ -n $meta ]]; then
-      printf '%s%s%s %s%-*s%s %s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$REPO_W" "$W_SOURCE/$W_REL" "$C_RST" "$C_DIM" "$meta" "$C_RST"
-    else
-      printf '%s%s%s %s%s%s\n' "$col" "$sym" "$C_RST" "$C_BLD" "$W_SOURCE/$W_REL" "$C_RST"
-    fi
-    cat -- "$W_BODY"
-  } >"$TMP/$idx.out"
-  printf '%s' "$status" >"$TMP/$idx.status"
+  if [[ $W_VALID == true ]]; then
+    printf -v meta '[%-*s %s %-*s %s %s]' "$PROV_W" "$label" "$SEP" "$PROTO_W" "$W_PROTO" "$SEP" "$W_CUR"
+    printf -v meta '%-*s%s %s%s' "$REPO_W" "$W_SOURCE/$W_REL" "$C_RST" "$C_DIM" "$meta"
+  else
+    meta=$W_SOURCE/$W_REL
+  fi
+  printf '%s%s%s %s%s%s\n%s' "$col" "$sym" "$C_RST" "$C_BLD" "$meta" "$C_RST" "$W_BODY" >"$TMP/$idx.out"
+  w_record "$idx" && printf '%s' "$W_STATUS" >"$TMP/$idx.status"
+}
 
-  jq -n --arg path "$W_PATH" --arg name "$W_REL" --arg source "$W_SOURCE" --arg status "$status" \
-        --arg provider "$W_PROVIDER" --arg host "$W_HOST" --arg protocol "$W_PROTO" --arg remote "$W_REMOTEURL" \
-        --arg current "$W_CUR" --argjson fetched "$W_FETCHED" --argjson valid "$W_VALID" \
-        --argjson dirty "$W_DIRTY" --argjson untracked "$W_UNTRACKED" \
-        --rawfile br "$W_BR" --rawfile ev "$W_EV" --rawfile ro "$W_RO" '
-    def rows($s): $s | split("\n") | map(select(length > 0) | split("\t"));
-    { path: $path, name: $name, source: $source, status: $status, valid: $valid,
-      provider: $provider, host: $host, protocol: $protocol, remote: $remote,
-      currentBranch: $current, fetched: $fetched,
-      dirtyFiles: (if $dirty < 0 then null else $dirty end),
-      untrackedFiles: (if $untracked < 0 then null else $untracked end),
-      branches: [ rows($br)[] | { name: .[0], upstream: (if .[1] == "" then null else .[1] end),
-                                  ahead: (.[2] | tonumber), behind: (.[3] | tonumber),
-                                  gone: (.[4] == "1"), worktree: (if .[5] == "" then null else .[5] end) } ],
-      remoteOnly: ($ro | split("\n") | map(select(length > 0))),
-      events: [ rows($ev)[] | { level: .[0], branch: (if .[1] == "" then null else .[1] end), action: .[2], message: .[3] } ] }
-  ' >"$TMP/$idx.json.tmp" && mv -f "$TMP/$idx.json.tmp" "$TMP/$idx.json"
+results_json() { # the records of all workers, on stdin -> one JSON array
+  jq -Rs '
+    def rows: split("\n") | map(select(length > 0) | split("\t"));
+    def text: if . == "" then null else . end;
+    def count: tonumber | if . < 0 then null else . end;
+    split("\u001d\n")[:-1] | map(split("\u001e") as [$head, $br, $ev, $ro] | ($head | split("\u001f")) as $f
+      | { path: $f[0], name: $f[1], source: $f[2], status: $f[3], valid: ($f[4] == "true") }
+        + (if $f[4] == "crashed" then { fetched: false }
+           else { provider: $f[5], host: $f[6], protocol: $f[7], remote: $f[8], currentBranch: $f[9], fetched: ($f[10] == "true"),
+                  dirtyFiles: ($f[11] | count), untrackedFiles: ($f[12] | count) } end)
+        + { branches: [ $br | rows[] | { name: .[0], upstream: (.[1] | text), ahead: (.[2] | tonumber), behind: (.[3] | tonumber),
+                                         gone: (.[4] == "1"), worktree: (.[5] | text) } ],
+            remoteOnly: ($ro | split("\n") | map(select(length > 0))),
+            events: [ $ev | rows[] | { level: .[0], branch: (.[1] | text), action: .[2], message: .[3] } ] })'
 }
 
 process_repo() { # idx path source rel
@@ -1120,20 +1126,13 @@ process_repo() { # idx path source rel
   set +e
   trap - ERR
   W_PATH=$2 W_SOURCE=$3 W_REL=$4
-  W_BR=$TMP/$idx.br W_EV=$TMP/$idx.ev W_RO=$TMP/$idx.ro W_BODY=$TMP/$idx.body
-  : >"$W_BR"; : >"$W_EV"; : >"$W_RO"; : >"$W_BODY"
-  W_FETCHED=false W_VALID=true W_DIRTY=-1 W_UNTRACKED=-1 W_ONCE=()
-
   if ! w_init "$TMP/$idx.rv"; then
     w_finalize "$idx"
     return 0
   fi
   if [[ -n $PROVIDER_FILTER && $W_PROVIDER != "${PROVIDER_FILTER,,}" ]]; then
-    printf 'excluded' >"$TMP/$idx.status"
-    : >"$TMP/$idx.out"
-    jq -n --arg path "$W_PATH" --arg name "$W_REL" --arg source "$W_SOURCE" \
-      '{path: $path, name: $name, source: $source, status: "excluded", valid: true, branches: [], remoteOnly: [], events: [], fetched: false}' \
-      >"$TMP/$idx.json"
+    W_STATUS=excluded
+    w_record "$idx" && printf 'excluded' >"$TMP/$idx.status"
     return 0
   fi
 
@@ -1152,26 +1151,31 @@ process_repo() { # idx path source rel
 }
 
 synth_crash() { # idx : the worker died without producing a result
-  local idx=$1 msg="worker terminated unexpectedly"
-  if [[ -s $TMP/$idx.err ]]; then msg="$msg: $(head -n1 "$TMP/$idx.err")"; fi
+  local idx=$1 msg="worker terminated unexpectedly" line=""
+  local W_PATH=${REPO_PATH[$1]} W_REL=${REPO_REL[$1]} W_SOURCE=${REPO_SRC[$1]} W_STATUS=error W_VALID=crashed W_BR="" W_EV
+  local -a W_RO=()
+  if [[ -s $TMP/$idx.err ]]; then
+    IFS= read -r line <"$TMP/$idx.err" || true
+    msg="$msg: ${line//[$'\t\r']/ }"
+  fi
+  W_EV=$'error\t\tworker\t'$msg$'\n'
+  w_record "$idx"
   printf 'error' >"$TMP/$idx.status"
-  printf '%s%s%s %s\n    %s%s%s\n' "$C_RED" "$SYM_ERR" "$C_RST" "${REPO_SRC[$idx]}/${REPO_REL[$idx]}" "$C_RED" "$msg" "$C_RST" >"$TMP/$idx.out"
-  jq -n --arg path "${REPO_PATH[$idx]}" --arg name "${REPO_REL[$idx]}" --arg source "${REPO_SRC[$idx]}" --arg msg "$msg" \
-    '{path: $path, name: $name, source: $source, status: "error", valid: false, fetched: false, branches: [], remoteOnly: [],
-      events: [{level: "error", branch: null, action: "worker", message: $msg}]}' >"$TMP/$idx.json"
+  printf '%s%s%s %s\n    %s%s%s\n' "$C_RED" "$SYM_ERR" "$C_RST" "$W_SOURCE/$W_REL" "$C_RED" "$msg" "$C_RST" >"$TMP/$idx.out"
 }
 
 # ------------------------------------------------------------------ orchestration
 NEXT=0
 TOTAL=0
 flush_ready() {
-  local st
+  local st out
   while (( NEXT < TOTAL )) && [[ -e $TMP/$NEXT.done ]]; do
-    if [[ ! -s $TMP/$NEXT.json ]]; then synth_crash "$NEXT"; fi
+    if [[ ! -s $TMP/$NEXT.status ]]; then synth_crash "$NEXT"; fi
     if (( ! JSON )); then
       st=$(<"$TMP/$NEXT.status")
       if [[ $st != excluded ]] && ! { (( QUIET )) && [[ $st == ok || $st == changed ]]; }; then
-        cat -- "$TMP/$NEXT.out"
+        IFS= read -r -d '' out <"$TMP/$NEXT.out" || true # the whole file, without starting cat
+        printf '%s' "$out"
       fi
     fi
     NEXT=$((NEXT + 1))
@@ -1179,11 +1183,14 @@ flush_ready() {
 }
 
 update_state() { # merges $TMP/results.json into state.json
-  local now missing k
-  local -a missing_keys=()
-  now=$(date '+%Y-%m-%d %H:%M:%S')
+  local now gone="" k
+  printf -v now '%(%Y-%m-%d %H:%M:%S)T' -1
   state_ensure
-  json_edit "$STATE_FILE" --slurpfile r "$TMP/results.json" --arg ts "$now" '
+  # forget repositories that no longer exist on disk
+  while IFS= read -r k; do
+    if [[ ! -e $k/.git ]]; then gone+=$k$'\n'; fi
+  done < <(jq -r --slurpfile r "$TMP/results.json" '[(.repositories | keys[]), $r[0][].path] | unique[]' "$STATE_FILE")
+  json_edit "$STATE_FILE" --slurpfile r "$TMP/results.json" --arg ts "$now" --arg gone "$gone" '
     .version = 2 | .lastUpdated = $ts
     | reduce ($r[0][] | select(.status != "excluded")) as $x (.;
         (.repositories[$x.path] // {}) as $o
@@ -1198,20 +1205,27 @@ update_state() { # merges $TMP/results.json into state.json
                needsPush: ([$x.branches[] | select(.ahead > 0 and .upstream != null and (.gone | not))] | length > 0),
                branches: ([$x.branches[] | {key: .name, value: {upstream, ahead, behind, gone}}] | from_entries),
                remoteOnly: $x.remoteOnly
-             } else ($o + {name: $x.name, source: $x.source, lastChecked: $ts, lastStatus: "error"}) end))'
-  # forget repositories that no longer exist on disk
-  while IFS= read -r k; do
-    if [[ ! -e $k/.git ]]; then missing_keys+=("$k"); fi
-  done < <(jq -r '.repositories | keys[]' "$STATE_FILE")
-  if (( ${#missing_keys[@]} )); then
-    missing=$(printf '%s\n' "${missing_keys[@]}" | jq -R . | jq -s .)
-    json_edit "$STATE_FILE" --argjson gone "$missing" 'del(.repositories[$gone[]])'
-  fi
+             } else ($o + {name: $x.name, source: $x.source, lastChecked: $ts, lastStatus: "error"}) end))
+    | del(.repositories[$gone | split("\n")[]])'
 }
 
+# summary of the results, shared by the text and the --json output
+readonly SUMMARY_JQ='def summary: . as $r | {
+    repos: ([$r[] | select(.status != "excluded")] | length),
+    ok: ([$r[] | select(.status == "ok")] | length),
+    changed: ([$r[] | select(.status == "changed")] | length),
+    warnings: ([$r[] | select(.status == "warn")] | length),
+    errors: ([$r[] | select(.status == "error")] | length),
+    filteredOut: ([$r[] | select(.status == "excluded")] | length),
+    fetched: ([$r[] | select(.fetched)] | length),
+    pulledBranches: ([$r[].events[] | select(.action == "pull" and .level == "act")] | length),
+    pushedBranches: ([$r[].events[] | select(.action == "push" and .level == "act")] | length),
+    plannedActions: ([$r[].events[] | select(.level == "plan")] | length)
+  };'
+
 cmd_repos() {
-  local i running=0 total_err
-  local -a files=()
+  local i running=0 now lvl rpath br act msg repos ok changed warns errs pulled pushed planned
+  local -a files=() lines=()
   load_config
   if ! resolve_roots; then EXIT_CODE=1; return 0; fi
   discover_repos
@@ -1274,38 +1288,29 @@ cmd_repos() {
 
   for ((i = 0; i < TOTAL; i++)); do
     if [[ -s $TMP/$i.err ]]; then log WARN "stderr from ${REPO_PATH[$i]}: $(head -c 500 "$TMP/$i.err" | tr '\n' ' ')"; fi
-    files+=("$TMP/$i.json")
+    files+=("$TMP/$i.rec")
   done
-  jq -s '.' "${files[@]}" >"$TMP/results.json" || die "could not combine results"
+  cat -- "${files[@]}" | results_json >"$TMP/results.json" || die "could not combine results"
 
-  jq '. as $r | {
-        repos: ([$r[] | select(.status != "excluded")] | length),
-        ok: ([$r[] | select(.status == "ok")] | length),
-        changed: ([$r[] | select(.status == "changed")] | length),
-        warnings: ([$r[] | select(.status == "warn")] | length),
-        errors: ([$r[] | select(.status == "error")] | length),
-        filteredOut: ([$r[] | select(.status == "excluded")] | length),
-        fetched: ([$r[] | select(.fetched)] | length),
-        pulledBranches: ([$r[].events[] | select(.action == "pull" and .level == "act")] | length),
-        pushedBranches: ([$r[].events[] | select(.action == "push" and .level == "act")] | length),
-        plannedActions: ([$r[].events[] | select(.level == "plan")] | length)
-      }' "$TMP/results.json" >"$TMP/summary.json"
-
-  # log everything noteworthy
-  while IFS=$'\x1f' read -r lvl rpath br act msg; do # not tab: read would collapse the empty branch column
+  # one jq for the text: the counts, the lines of the error list, then every noteworthy event for the log
+  mapfile -d $'\x1d' -t lines < <(jq -j "$SUMMARY_JQ"' (summary | [.repos, .ok, .changed, .warnings, .errors, .pulledBranches, .pushedBranches, .plannedActions]
+      | map(tostring) | join(" ")), "\u001d",
+    ([.[] as $r | $r.events[] | select(.level == "error")
+      | "  \($r.source)/\($r.name)\(if .branch then " [" + .branch + "]" else "" end): \(.message)\n"] | join("")), "\u001d",
+    (.[] as $r | $r.events[] | select(.level != "info") | ([.level, $r.path, (.branch // ""), .action, .message] | join("\u001f")), "\u001d")' "$TMP/results.json")
+  read -r repos ok changed warns errs pulled pushed planned <<<"${lines[0]}"
+  for i in "${lines[@]:2}"; do
+    IFS=$'\x1f' read -r lvl rpath br act msg <<<"$i" # not tab: read would collapse the empty branch column
     log "${lvl^^}" "$rpath${br:+ [$br]} $act: $msg"
-  done < <(jq -r '.[] as $r | $r.events[] | select(.level != "info") | [.level, $r.path, (.branch // ""), .action, .message] | join("\u001f")' "$TMP/results.json")
+  done
 
   if (( JSON )); then
+    printf -v now '%(%Y-%m-%dT%H:%M:%S%z)T' -1
     jq -n --arg command "$CMD" --argjson dryRun "$( ((DRY_RUN)) && echo true || echo false )" \
-          --arg generatedAt "$(date '+%Y-%m-%dT%H:%M:%S%z')" --argjson excl "$EXCLUDED_COUNT" \
-          --slurpfile summary "$TMP/summary.json" --slurpfile repos "$TMP/results.json" '
+          --arg generatedAt "$now" --argjson excl "$EXCLUDED_COUNT" --slurpfile repos "$TMP/results.json" "$SUMMARY_JQ"'
       {command: $command, dryRun: $dryRun, generatedAt: $generatedAt, excludedByConfig: $excl,
-       summary: $summary[0], repos: [$repos[0][] | select(.status != "excluded")]}'
+       summary: ($repos[0] | summary), repos: [$repos[0][] | select(.status != "excluded")]}'
   else
-    local repos ok changed warns errs pulled pushed planned
-    IFS=$'\t' read -r repos ok changed warns errs _ _ pulled pushed planned < <(
-      jq -r '[.repos, .ok, .changed, .warnings, .errors, .filteredOut, .fetched, .pulledBranches, .pushedBranches, .plannedActions] | @tsv' "$TMP/summary.json")
     printf '\n%s%s repos%s' "$C_BLD" "$repos" "$C_RST"
     printf ' %s %s ok' "$SEP" "$((ok + changed))"
     if (( pulled )); then printf ' %s %s%s branch(es) pulled%s' "$SEP" "$C_GRN" "$pulled" "$C_RST"; fi
@@ -1317,8 +1322,7 @@ cmd_repos() {
     printf '\n'
     if (( errs )); then
       printf '\n%sErrors:%s\n' "$C_RED" "$C_RST"
-      jq -r '.[] | . as $r | $r.events[] | select(.level == "error")
-             | "  \($r.source)/\($r.name)\(if .branch then " [" + .branch + "]" else "" end): \(.message)"' "$TMP/results.json"
+      printf '%s' "${lines[1]}"
     fi
   fi
 
@@ -1327,8 +1331,7 @@ cmd_repos() {
       if (( ! DRY_RUN )); then update_state; fi ;;
   esac
 
-  total_err=$(jq -r '.errors' "$TMP/summary.json")
-  if (( total_err > 0 )); then EXIT_CODE=2; fi
+  if (( errs > 0 )); then EXIT_CODE=2; fi
   rm -rf -- "$TMP"; TMP=""
   release_lock
   return 0
