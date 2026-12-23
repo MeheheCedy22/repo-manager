@@ -835,7 +835,7 @@ part_menu_rescan() {
   check "rescan: lists the removed repo" has "gone: $S/scan/gone" "$out"
   check "rescan: report shows it now"   has scan/new "$(tr -d '\r' <<<"$out" | sed -n '/^  Report$/,/state last updated/p')"
   # shellcheck disable=SC2016  # jq variable, not a shell one
-  check "rescan: state has it"          jq -e --arg p "$S/scan/new" '.repositories | has($p)' "$REPO_MANAGER_HOME/state.json"
+  check "rescan: state has it"          jq --arg p "$S/scan/new" '.repositories | if has($p) then empty else error end' "$REPO_MANAGER_HOME/state.json"
   check "rescan: no lock left"          test ! -e "$REPO_MANAGER_HOME/lock"
   out=$(plain_menu r ^ 0)
   check "rescan: second run finds nothing" has 'No new or removed repositories' "$out"
