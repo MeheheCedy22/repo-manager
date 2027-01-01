@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.10.0"
+readonly VERSION="2.11.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -108,7 +108,7 @@ NET_TIMEOUT=$DEF_TIMEOUT
 INCLUDE_NESTED=0
 SELF_UPDATE=1
 USE_FZF=1
-FZF_LAYOUT=list
+FZF_LAYOUT="split"
 QUEUE=0 QUEUE_DELAY=3 # settings.commandQueue, settings.queueDelaySeconds: the split menu's command queue
 SPLIT_DIR="" # the menu's temp files: inputrc, and the split menu's run outputs
 SELF="" # this script, as a full path
@@ -237,8 +237,8 @@ CONFIGURATION COMMANDS
       selfUpdate BOOL            check for updates when the menu starts
       useFzf BOOL                use fzf for the menu if installed (default
                                  true; false prints the menu instead)
-      fzfLayout list|split       fzf menu layout; split shows each command's
-                                 output beside the menu
+      fzfLayout split|list       fzf menu layout; split (default) shows
+                                 each command's output beside the menu
       commandQueue BOOL          split layout: keys pressed while a command
                                  runs are queued (default false)
       queueDelaySeconds N        queued commands: undo time, and the pause
@@ -490,7 +490,7 @@ config_ensure() { # checks config.json (created or migrated if needed) -> CFG: t
     else "ok",
       ((.settings // {}) | (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t),
         (.includeNestedRepos // false), (.sshOptions // $s), (.selfUpdate != false), (.useFzf != false),
-        (if .fzfLayout == "split" then "split" else "list" end), (.commandQueue == true), (.queueDelaySeconds // 3) | tostring),
+        (if .fzfLayout == "list" then "list" else "split" end), (.commandQueue == true), (.queueDelaySeconds // 3) | tostring),
       (try ((.settings.pruneDirs // $p) | .[] | "P\(.)") catch "E\(.)"),
       ((.exclusions // [])[] | select(type == "string" and length > 0) | "X" + .),
       (try ((.sources // [])[] | "S" + ([ .name, .path, ((.maxDepth // null) | tostring), (.enabled != false | tostring) ] | @tsv)) catch "E\(.)"),
@@ -2056,7 +2056,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       (.maxDepth // $d), (.jobs // $j), (.networkTimeoutSeconds // $t), (.includeNestedRepos == true), (.sshOptions // $s),
       (.selfUpdate != false), (.useFzf != false), ((.pruneDirs // $p) | join(" ")),
       ((.hostProviders // {}) | to_entries | map("\(.key)=\(.value)") | join(" ")),
-      (if .fzfLayout == "split" then "split" else "list" end), (.commandQueue == true), (.queueDelaySeconds // 3)
+      (if .fzfLayout == "list" then "list" else "split" end), (.commandQueue == true), (.queueDelaySeconds // 3)
       | tostring' "$CONFIG_FILE")
     mapfile -t excl < <(jq -r '(.exclusions // [])[]' "$CONFIG_FILE") # as saved, so remove finds them
     srcs=() on=""

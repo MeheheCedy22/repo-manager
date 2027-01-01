@@ -83,6 +83,7 @@ pick_sources() { # app dir: sources a and b enabled, c disabled
     run source add "$n" "$S/pick/$n" >/dev/null 2>&1
   done
   run source disable c >/dev/null 2>&1
+  run config set fzfLayout list >/dev/null 2>&1 # these checks read what commands print between two menus
   before=$(cksum <"$REPO_MANAGER_HOME/config.json")
 }
 
@@ -799,6 +800,7 @@ if [[ ! -e $S/ff.once ]]; then touch "$S/ff.once"; printf '1\n1  Fetch\n'; exit 
 k=; IFS= read -r -s -n 1 -t 1.5 k </dev/tty; echo "got:[\$k]" >>"$S/ff.log"; exit 130
 EOF
   hang_repo
+  run config set fzfLayout list >/dev/null 2>&1
   out=$(GIT_SSH_COMMAND='sleep 1 #' PATH=$S/fakefzf:$PATH menu '@Fetch' 3)
   check "fzf: early key was forgotten"  test "$(cat "$S/ff.log" 2>/dev/null)" = 'got:[]'
   check "fzf: push did not run"         test "$(heads Push "$out")" = 0
@@ -1013,8 +1015,7 @@ part_fzf_split() {
   out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
   check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
   # with no sources, s and e say so above the output, not in lines that pile up over the menu
-  export REPO_MANAGER_HOME=$S/nosources
-  run config set fzfLayout split >/dev/null 2>&1
+  export REPO_MANAGER_HOME=$S/nosources # a new config: split is the default layout
   for k in s e; do
     out=$(fzf_menu "$k" '@Repo Manager' 0)
     check "fzf split: $k without sources, shown" has ' No sources yet: press a to add one. ' "$out"
