@@ -32,7 +32,7 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - jq >= 1.6
 - optional: `timeout` (or `gtimeout`) and `fzf` >= 0.60 for the menu
 
-If a tool is missing, repo-manager suggests the install command for your system (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS and their derivatives, or macOS). Each command only asks for what it uses: `report`, `source`, `exclude` and `config` work without `git`, and `self-update` works without `jq` (it then uses the default network settings instead of `config.json`). It never installs anything itself. Optional tools are only mentioned when the menu opens; without `fzf`, press `n` there to keep the printed menu for good (it sets `useFzf` to `false`).
+If a tool is missing, repo-manager suggests the install command for your system (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS and their derivatives, or macOS). Each command only asks for what it uses: `report`, `source`, `exclude` and `config` work without `git`, and `self-update` works without `jq` (it then uses the default network settings instead of `config.json`). It never installs anything itself. Optional tools are only mentioned when the menu opens; without `fzf`, you are asked before the menu opens: `n` keeps the printed menu for good (it sets `useFzf` to `false`), any other key just opens the menu.
 
 ## Install
 

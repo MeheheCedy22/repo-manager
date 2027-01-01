@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.12.0"
+readonly VERSION="2.13.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1660,7 +1660,7 @@ MENU_ITEMS=(
 )
 MENU_KEY=""
 FZF_OK=0
-FZF_HINT=0 # 1 after suggesting fzf: n declines it
+FZF_HINT=0 # 1 if MENU_MSG suggests fzf, which is asked about before the menu opens
 MENU_MSG="" # what the last key did or why it did nothing, for the next menu screen in fzf
 MENU_OLD="" # the last message already shown: kept on screen, marked as old, until there is a new one
 NOTICE_SEEN="" # the split menu's notice when it was last left, to tell one that came since
@@ -1789,7 +1789,7 @@ fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected op
   (( rc != 2 ))
 }
 
-menu_optional_tools() { # suggests missing or outdated optional tools on the first menu screen -> MENU_MSG, FZF_HINT
+menu_optional_tools() { # suggests missing or outdated optional tools when the menu starts -> MENU_MSG, FZF_HINT
   local v
   local -a missing=()
   if (( USE_FZF )) && ! command -v fzf >/dev/null 2>&1; then missing+=(fzf) FZF_HINT=1; fi
@@ -1802,7 +1802,7 @@ menu_optional_tools() { # suggests missing or outdated optional tools on the fir
     MENU_MSG+=${MENU_MSG:+$'\n'}"fzf ${BASH_REMATCH[0]} is too old, 0.60 is needed: github.com/junegunn/fzf/releases"
     FZF_HINT=1
   fi
-  if (( FZF_HINT )); then MENU_MSG+=$'\n'"fzf gives a better menu. Press n to go without it (sets useFzf to false)."; fi
+  if (( FZF_HINT )); then MENU_MSG+=$'\n'"fzf gives a better menu. Press n to go without it (sets useFzf to false),"$'\n'"or any other key to open the menu."; fi
 }
 
 menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
@@ -2499,6 +2499,11 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
   menu_optional_tools
+  if (( FZF_HINT )); then
+    echo
+    menu_read_key || return 0 # shows the suggestion
+    if [[ ${MENU_KEY,,} == n ]]; then menu_save config set useFzf false; fi
+  fi
   SELF=$(fullpath "$0")
   SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX")
   while true; do
@@ -2529,8 +2534,6 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
       a) menu_add_source ;;
       c) menu_settings ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
-      n) if (( FZF_HINT )); then menu_save config set useFzf false; FZF_HINT=$DRY_RUN
-         else menu_unknown_key; fi ;;
       u) menu_head "Self-update"; self_update manual ;; # exits after an update, so the new version is started next
       *) menu_unknown_key ;;
     esac

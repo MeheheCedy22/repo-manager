@@ -13,6 +13,12 @@ export HOME=$S REPO_MANAGER_HOME=$S/home TMPDIR=$S GIT_CONFIG_NOSYSTEM=1
 git config --global user.name test
 git config --global user.email test@example.invalid
 git config --global advice.detachedHead false
+if ! command -v fzf >/dev/null; then # a fake, unusable one: otherwise every menu would first ask about the missing fzf
+  mkdir "$S/stub"
+  printf '#!/bin/sh\nexit 2\n' >"$S/stub/fzf"
+  chmod +x "$S/stub/fzf"
+  PATH=$PATH:$S/stub
+fi
 
 fails=0
 check() { # description, then a command that must succeed
@@ -661,23 +667,26 @@ part_install_hints() {
   if ! command -v python3 >/dev/null; then return; fi # the rest needs a terminal
   echo ID=debian >"$S/os-release"
   m='Not installed: fzf timeout. Install with: '
-  out=$(TOOL=$S/distro.sh menu ^ '\n' ^ 0 | sed 's/sudo //')
+  out=$(TOOL=$S/distro.sh menu ^ x ^ '\n' ^ 0 | sed 's/sudo //')
   check "install: menu names optional tools, once" test "$(grep -cF "${m}apt install fzf coreutils" <<<"$out")" = 1
   check "install: menu within 80 columns" test "$(widest "$out")" -le 80
   # shellcheck disable=SC2016 # expanded by the fake fzf
   printf '#!/bin/bash\nif [[ $1 == --version ]]; then echo "0.38.0 (debian)"; else exit 2; fi\n' >"$S/bin/fzf"
   chmod +x "$S/bin/fzf"
-  out=$(TOOL=$S/distro.sh menu ^ 0)
+  out=$(TOOL=$S/distro.sh menu ^ x ^ 0)
   check "install: old fzf"           has 'fzf 0.38 is too old, 0.60 is needed' "$out"
-  check "install: old fzf can be declined" has 'Press n to go without it' "$out"
+  check "fzf question: before the menu"  test "$(tr -d '\r' <<<"$out" | grep -nF 'Press n to go without it' | cut -d: -f1)" -lt "$(tr -d '\r' <<<"$out" | grep -nF '0  Exit' | cut -d: -f1)"
   rm "$S/bin/fzf"
-  out=$(TOOL=$S/distro.sh menu ^ d ^ n ^ 0)
-  check "fzf declined: dry run saves nothing" test "$(cfg useFzf)" != false
-  out=$(TOOL=$S/distro.sh menu ^ n ^ n ^ 0)
+  MENU_OPTS=(-n)
+  out=$(TOOL=$S/distro.sh menu ^ n ^ 0)
+  MENU_OPTS=()
+  check "fzf declined: dry run saves nothing" test "$(cfg useFzf)" = null
+  out=$(TOOL=$S/distro.sh menu ^ x ^ 0)
+  check "fzf question: another key opens the menu" test "$(items "$out")/$(cfg useFzf)" = 17/null
+  out=$(TOOL=$S/distro.sh menu ^ n ^ 0)
   check "fzf declined: saved"        test "$(cfg useFzf)" = false
   check "fzf declined: says so"      has 'Set useFzf = false' "$out"
-  check "fzf declined: menu goes on" test "$(items "$out")" = 51
-  check "fzf declined: n is unknown again" has 'Unknown key' "$out"
+  check "fzf declined: menu opens"   test "$(items "$out")" = 17
   out=$(TOOL=$S/distro.sh menu ^ 0)
   check "fzf declined: not suggested again" hasnt fzf "$out"
   check "fzf declined: timeout still is" has 'Not installed: timeout. ' "$out"
