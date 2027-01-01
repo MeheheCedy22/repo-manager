@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.13.0"
+readonly VERSION="2.14.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -151,7 +151,13 @@ err()  { printf '%serror:%s %s\n' "$E_RED" "$E_RST" "$*" >&2; log ERROR "$*"; }
 warn() { printf '%swarning:%s %s\n' "$E_YEL" "$E_RST" "$*" >&2; log WARN "$*"; }
 note() { printf '%s\n' "$*" >&2; log INFO "$*"; }
 die()  { err "$*"; exit 1; }
-usage_err() { err "$*"; echo "Try '$PROG --help'." >&2; exit 64; }
+usage_err() {
+  err "$*"
+  echo "Try '$PROG --help'." >&2
+  if [[ -z $SPLIT_DIR ]]; then update_hint; fi # not in the menu, which has its own self-update
+  exit 64
+}
+update_hint() { echo "Not in the help? Run '$PROG self-update', then '$PROG --help' again." >&2; }
 
 on_err() {
   local rc=$1 line=$2 cmd=$3
@@ -2674,7 +2680,7 @@ main() {
   case $CMD in
     "")
       if [[ -t 0 && -t 1 ]]; then interactive_menu
-      else usage >&2; EXIT_CODE=64
+      else usage >&2; echo >&2; update_hint; EXIT_CODE=64
       fi ;;
     fetch|pull|push|sync|status|log) cmd_repos ;;
     list) cmd_list ;;

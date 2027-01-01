@@ -692,6 +692,21 @@ part_install_hints() {
   check "fzf declined: timeout still is" has 'Not installed: timeout. ' "$out"
 }
 
+part_usage_hint() {
+  # --- a command line that is not understood points to the help, and to self-update for a newer one
+  export REPO_MANAGER_HOME=$S/usageapp
+  hint="Not in the help? Run 'repo-manager.sh self-update', then 'repo-manager.sh --help' again."
+  for k in no-such-command --no-such-option 'config set jobs 99'; do
+    # shellcheck disable=SC2086 # several words
+    out=$(run $k 2>&1 >/dev/null)
+    check "usage: $k, exit 64"         test $? = 64
+    check "usage: $k, suggests help and self-update" test "$(tail -n 2 <<<"$out")" = "Try 'repo-manager.sh --help'."$'\n'"$hint"
+  done
+  out=$(run </dev/null 2>&1 >/dev/null)
+  check "usage: no command, no terminal" test "$?/$(tail -n 1 <<<"$out")" = "64/$hint"
+  check "usage: nothing after a good command" test -z "$(run list --json -p "$S" 2>&1 >/dev/null | grep -F 'self-update')"
+}
+
 # menu parts need a terminal, which python3 provides
 
 part_menu_add() {
@@ -1039,7 +1054,7 @@ part_fzf_split() {
 PARTS=("$@")
 if (( ! $# )); then
   PARTS=(menu_settings fzf_select fzf_select_keys menu_add_cancel menu_select fzf_menu fzf_settings queue menu_add menu_keys network fzf_split menu_rescan
-         menu_fzf_fallback split menu_enable selfupdate install_hints git report paths completion)
+         menu_fzf_fallback split menu_enable selfupdate install_hints usage_hint git report paths completion)
   for p in $(compgen -A function part_); do
     if [[ " ${PARTS[*]} " != *" ${p#part_} "* ]]; then echo "FAIL  $p is not in PARTS"; fails=$((fails + 1)); fi
   done

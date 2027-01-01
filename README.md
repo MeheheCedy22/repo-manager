@@ -122,7 +122,7 @@ Without `fzf`:
 
 ![The settings screen: every setting with its current value, plus adding, enabling and removing sources and exclusions](docs/settings.svg)
 
-When the menu starts it checks for a new version of repo-manager by fast-forwarding the git clone it runs from (same rules as for your repos: never with local changes or local commits, at most about 5 s when offline). If it updated, it says so and exits; run it again to use the new version. `config set selfUpdate false` turns the check off, and `-n` skips it. Command-line commands never update themselves; use `repo-manager self-update`, or press `u` in the menu (works even with the check turned off).
+When the menu starts it checks for a new version of repo-manager by fast-forwarding the git clone it runs from (same rules as for your repos: never with local changes or local commits, at most about 5 s when offline). If it updated, it says so and exits; run it again to use the new version. `config set selfUpdate false` turns the check off, and `-n` skips it. Command-line commands never update themselves; use `repo-manager self-update` (usage errors suggest it, in case the command or option is newer than your version), or press `u` in the menu (works even with the check turned off).
 
 ## Files
 
