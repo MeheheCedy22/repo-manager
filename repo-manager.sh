@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.8.0"
+readonly VERSION="2.9.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -363,26 +363,27 @@ install_hint() { # text, tools -> ". text: command", or nothing if the distro is
   if [[ -n $cmd ]]; then printf '. %s: %s' "$1" "$cmd"; fi
 }
 
-require_tools() {
+require_tools() { # tools among git and jq: dies if one is missing or too old
   local t v
   local -a missing=()
-  for t in git jq; do
+  for t in "$@"; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
   if (( ${#missing[@]} )); then die "missing required tool(s): ${missing[*]}$(install_hint "Install with" "${missing[@]}")"; fi
 
-  v=$(git --version)
-  if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
-    if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 23) )); then
-      die "git >= 2.23 is required (found: $v)$(install_hint "Update with" git)"
+  for t in "$@"; do
+    v=$("$t" --version)
+    if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
+      case $t in
+        git) if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 23) )); then
+               die "git >= 2.23 is required (found: $v)$(install_hint "Update with" git)"
+             fi ;;
+        jq) if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 6) )); then
+              die "jq >= 1.6 is required (found: $v)$(install_hint "Update with" jq)"
+            fi ;;
+      esac
     fi
-  fi
-  v=$(jq --version)
-  if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
-    if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 6) )); then
-      die "jq >= 1.6 is required (found: $v)$(install_hint "Update with" jq)"
-    fi
-  fi
+  done
   if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN=timeout
   elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT_BIN=gtimeout
   fi
@@ -2613,6 +2614,7 @@ EOF
 }
 
 main() {
+  local jq_ok=1
   parse_args "$@"
   if [[ $CMD == completion ]]; then completion_script; exit 0; fi # before setup: no app dir, no config, no log
   if [[ $CMD == __split ]]; then # fzf reads its output with --ansi
@@ -2622,7 +2624,14 @@ main() {
     exit 0
   fi # internal: the split fzf menu
   setup_ui
-  require_tools
+  case $CMD in # only the tools the command uses; help, version and usage errors need none
+    "") if [[ -t 0 && -t 1 ]]; then require_tools git jq; fi ;;
+    fetch|pull|push|sync|status|log|list) require_tools git jq ;;
+    report|source|exclude|config) require_tools jq ;;
+    self-update) # works without jq, so a clone can always be updated
+      require_tools git
+      if ! ( require_tools jq ) 2>/dev/null; then jq_ok=0; fi ;;
+  esac
   ensure_app_dirs
   rotate_logs
   trap cleanup EXIT
@@ -2645,7 +2654,10 @@ main() {
     config) cmd_config ;;
     help) usage ;;
     version) echo "$PROG $VERSION" ;;
-    self-update) load_config; self_update manual ;;
+    self-update)
+      if (( jq_ok )); then load_config
+      else note "jq >= 1.6 not found: config.json is not read, using the default network settings"; fi
+      self_update manual ;;
     *) usage_err "unknown command: $CMD" ;;
   esac
   return 0

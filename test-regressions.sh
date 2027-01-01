@@ -596,7 +596,7 @@ part_install_hints() {
   # --- missing tools: the install command fits the distro. $S/distro.sh reads $S/os-release and finds only the tools in $S/bin
   export REPO_MANAGER_HOME=$S/hintapp
   mkdir -p "$S/bin"
-  for k in bash cat chmod comm cp cut date dirname find git grep head jq ls mkdir mktemp mv od ps rm sed sleep sort tail tr uname wc; do
+  for k in bash cat chmod comm cp cut date dirname env find git grep head jq ls mkdir mktemp mv od ps rm sed sleep sort tail tr uname wc; do
     ln -s "$(command -v "$k")" "$S/bin/$k"
   done
   sed "s|/etc/os-release|$S/os-release|g" "$TOOL" >"$S/distro-tool.sh"
@@ -617,6 +617,45 @@ part_install_hints() {
   check "install: too old"           test "$(hint 'ID=alpine\n')" = 'error: jq >= 1.6 is required (found: jq-1.5). Update with: apk add jq'
   rm "$S/bin/jq"
   ln -s "$(command -v jq)" "$S/bin/jq"
+
+  # --- only the tools a command uses are required
+  echo ID=other >"$S/os-release"
+  tool() { bash "$S/distro.sh" --color never "$@" 2>&1; }
+  mv "$S/bin/git" "$S/bin/git.off"
+  for k in report 'source list' 'exclude list' 'config show'; do
+    # shellcheck disable=SC2086 # two words
+    out=$(tool $k)
+    check "tools: $k without git"    test $? = 0
+  done
+  check "tools: status needs git"    grep -qF 'missing required tool(s): git' <<<"$(tool status)"
+  check "tools: self-update needs git" grep -qF 'missing required tool(s): git' <<<"$(tool self-update)"
+  mv "$S/bin/jq" "$S/bin/jq.off"
+  out=$(tool help)
+  check "tools: help needs none"     test $? = 0
+  out=$(tool version)
+  check "tools: version needs none"  test $? = 0
+  out=$(tool no-such-command)
+  check "tools: unknown command, usage error" test $? = 64
+  check "tools: both are named"      grep -qF 'missing required tool(s): git jq' <<<"$(tool list)"
+  check "tools: config needs only jq" grep -qxF 'error: missing required tool(s): jq' <<<"$(tool config show)"
+  mv "$S/bin/git.off" "$S/bin/git"
+  # self-update without jq, in a clone that is 1 commit behind
+  git init -q --bare "$S/hint-remote.git"
+  git -C "$S/hint-remote.git" symbolic-ref HEAD refs/heads/main
+  git init -q "$S/hint-dev"
+  git -C "$S/hint-dev" checkout -q -b main
+  cp "$S/distro-tool.sh" "$S/hint-dev/distro-tool.sh"
+  git -C "$S/hint-dev" add .
+  git -C "$S/hint-dev" commit -qm v1
+  git -C "$S/hint-dev" push -q "$S/hint-remote.git" main
+  git clone -q "$S/hint-remote.git" "$S/hint-inst"
+  git -C "$S/hint-dev" commit -q --allow-empty -m v2
+  git -C "$S/hint-dev" push -q "$S/hint-remote.git" main
+  out=$(PATH=$S/bin bash "$S/hint-inst/distro-tool.sh" --color never self-update 2>&1)
+  check "self-update: without jq, exit 0" test $? = 0
+  check "self-update: without jq, moved" test "$(ref "$S/hint-inst" main)" = "$(ref "$S/hint-dev" main)"
+  check "self-update: without jq, says config is not read" grep -qF 'config.json is not read' <<<"$out"
+  mv "$S/bin/jq.off" "$S/bin/jq"
 
   if ! command -v python3 >/dev/null; then return; fi # the rest needs a terminal
   echo ID=debian >"$S/os-release"
