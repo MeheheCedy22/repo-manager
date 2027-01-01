@@ -971,6 +971,7 @@ part_fzf_settings() {
   check "fzf: settings, no printed list" test "$(items "$out")" = 0
   check "fzf: saved setting, shown"    has 'Set jobs = 9' "$out"
   check "fzf: saved setting, no line"  no_line 'Set jobs' "$out"
+  check "fzf: message marked as new, then old" test "$(grep -c '● Set jobs = 9' <<<"$out")/$(grep -c 'old: Set jobs = 9' <<<"$out")" = 1/1
   out=$(fzf_menu c '@Settings' 2 '\x15' '99\r' '@Settings' x '@Settings' '\x1b' '@Repo Manager' 0)
   check "fzf: rejected value, shown"   has 'error: jobs must be 1-64' "$out"
   check "fzf: rejected value, no line" no_line 'error: jobs' "$out"
@@ -1021,6 +1022,8 @@ part_fzf_split() {
     check "fzf split: $k without sources, shown" has ' No sources yet: press a to add one. ' "$out"
     check "fzf split: $k without sources, no line" no_line 'No sources yet' "$out"
   done
+  out=$(fzf_menu s '@● No sources yet' 9 '@finished, exit code' 0)
+  check "fzf split: message is old after a command" has 'old: No sources yet' "$out"
 }
 
 # --- run them: "test-regressions.sh [PART...]", all by default; the slowest first

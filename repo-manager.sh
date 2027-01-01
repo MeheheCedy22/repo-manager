@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.11.0"
+readonly VERSION="2.12.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -122,13 +122,13 @@ TIMEOUT_BIN=""
 # ------------------------------------------------------------------ UI
 C_RED='' C_GRN='' C_YEL='' C_CYN='' C_DIM='' C_BLD='' C_RST='' C_DRY=''
 E_RED='' E_YEL='' E_RST=''
-SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...' SYM_RUN='>'
+SYM_OK='ok' SYM_CHG='+' SYM_WARN='!' SYM_ERR='x' SYM_UP='^' SYM_DN='v' SEP='|' SYM_RULE='-' SYM_PROMPT='>' SYM_MORE='...' SYM_RUN='>' SYM_NEW='*'
 
 setup_ui() {
   local lc=${LC_ALL:-${LC_CTYPE:-${LANG:-}}}
   lc=${lc,,}
   if [[ $lc == *utf-8* || $lc == *utf8* ]]; then
-    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯' SYM_MORE='…' SYM_RUN='▶'
+    SYM_OK='✔' SYM_CHG='✚' SYM_WARN='!' SYM_ERR='✖' SYM_UP='↑' SYM_DN='↓' SEP='·' SYM_RULE='─' SYM_PROMPT='❯' SYM_MORE='…' SYM_RUN='▶' SYM_NEW='●'
   fi
   if [[ -z ${NO_COLOR:-} && $COLOR_MODE != never ]]; then
     if [[ -t 1 || $COLOR_MODE == always ]]; then
@@ -1662,6 +1662,8 @@ MENU_KEY=""
 FZF_OK=0
 FZF_HINT=0 # 1 after suggesting fzf: n declines it
 MENU_MSG="" # what the last key did or why it did nothing, for the next menu screen in fzf
+MENU_OLD="" # the last message already shown: kept on screen, marked as old, until there is a new one
+NOTICE_SEEN="" # the split menu's notice when it was last left, to tell one that came since
 MENU_COLS=80 # every menu screen fits in this many columns; longer values are cut
 
 menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
@@ -1816,9 +1818,13 @@ menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> M
     input+=$l$'\n'
     keys+=$k,
   done
-  if [[ -n $MENU_MSG ]]; then
-    c=$(menu_msg_color)
-    while IFS= read -r l; do header+=$'\n'$c$(fit "$l" $((MENU_COLS - 4)))$C_RST; done <<<"$MENU_MSG"
+  if [[ -n $MENU_MSG$MENU_OLD ]]; then
+    c=$C_DIM h="old: "
+    if [[ -n $MENU_MSG ]]; then c=$(menu_msg_color) h="$SYM_NEW " MENU_OLD=$MENU_MSG; fi
+    while IFS= read -r l; do
+      header+=$'\n'$c$(fit "$h$l" $((MENU_COLS - 4)))$C_RST
+      h="  "
+    done <<<"$MENU_OLD"
   fi
   menu_flush
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle --ansi \
@@ -2191,8 +2197,9 @@ split_entry() { # file -> QENTRY: key, time it was queued, then the command's op
   mapfile -d '' -t QENTRY 2>/dev/null <"$1" && (( ${#QENTRY[@]} >= 2 ))
 }
 
-split_notice() { # dir color text: what just happened, shown in the preview's label
-  printf ' %s%s%s ' "$2" "$3" "$C_RST" >"$1/notice"
+split_notice() { # dir color text [mark]: what just happened, shown in the preview's label; marked as new by default
+  printf '%s' "$3" >"$1/notice.txt"
+  printf ' %s%s%s%s ' "$2" "${4-$SYM_NEW }" "$3" "$C_RST" >"$1/notice"
 }
 
 split_view() { # dir -> fzf actions that show the header (with the queue) and the latest notice
@@ -2384,8 +2391,8 @@ split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." and "queue DI
 }
 
 menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
-  local item k l h w input="" keys="" out rc=0 run base status pw qargs="" clear=""
-  local -a args=() binds=()
+  local item k l h w input="" keys="" out rc=0 run base status pw qargs="" aged="" seen
+  local -a args=() binds=() digits=()
   # the session's choices, for the commands started beside the menu
   for k in "${FILTER_SOURCES[@]}"; do args+=(-s "$k"); done
   for k in "${PATHS[@]}"; do args+=(-p "$k"); done
@@ -2399,14 +2406,13 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   if (( PULL_FETCH )); then args+=(--fetch); fi
   if (( ${#args[@]} )); then qargs=$(printf '%q ' "${args[@]}"); fi # printf on no arguments would still print ''
   base=$(printf '%q ' bash "$SELF" -- __split)
-  if (( ! QUEUE )); then clear="change-preview-label()+"; fi # the message of the last key; the queue sets its own
   w=$(menu_label_width "${MENU_ITEMS[@]}")
   for item in "${MENU_ITEMS[@]}"; do
     IFS='|' read -r k l h <<<"$item"
     if [[ $k == - ]]; then continue; fi
     printf -v input '%s%s  %-*s\n' "$input" "$k" "$w" "$l"
     if [[ $k == [1-9] ]]; then
-      binds+=(--bind "$k:${clear}transform($base key $(printf '%q ' "$SPLIT_DIR" "$k") $qargs)")
+      digits+=("$k")
     else
       keys+=$k,
     fi
@@ -2432,20 +2438,34 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   l=$((l + $(split_frame)))
   pw=$(split_pw "$(term_cols)" "$l")
   binds+=(--bind "resize:transform($base size $l)")
-  if [[ -n $MENU_MSG ]]; then # one line, and without the ~ that delimits the label in split_view
-    k=${MENU_MSG//$'\n'/  }
-    split_notice "$SPLIT_DIR" "$(menu_msg_color)" "$(fit "${k//\~/-}" $((pw > 24 ? pw - 8 : 16)))"
+  seen=$(cat -- "$SPLIT_DIR/notice.txt" 2>/dev/null || true)
+  if [[ -z $MENU_MSG && $seen != "$NOTICE_SEEN" ]]; then
+    MENU_OLD=$seen # came while another screen was open, so it is shown as new
+  elif [[ -n $MENU_MSG$MENU_OLD ]]; then # one line, and without the ~ that delimits the label
+    k=${MENU_MSG:-$MENU_OLD}
+    k=${k//$'\n'/  }
+    k=$(fit "${k//\~/-}" $((pw > 29 ? pw - 13 : 16)))
+    if [[ -n $MENU_MSG ]]; then
+      split_notice "$SPLIT_DIR" "$(menu_msg_color)" "$k"
+      MENU_OLD=$MENU_MSG
+    else
+      split_notice "$SPLIT_DIR" "$C_DIM" "$k" "old: "
+    fi
+    if (( ! QUEUE )); then aged="change-preview-label~ ${C_DIM}old: $k$C_RST ~+"; fi # by the next command; the queue has its own notices
   fi
-  if [[ -e $SPLIT_DIR/notice ]]; then
-    binds+=(--preview-label="$(<"$SPLIT_DIR/notice")")
-    if (( ! QUEUE )); then rm -f -- "$SPLIT_DIR/notice"; fi # shown once: the next command's key clears it
-  fi
+  if [[ -e $SPLIT_DIR/notice ]]; then binds+=(--preview-label="$(<"$SPLIT_DIR/notice")"); fi
+  for k in "${digits[@]}"; do
+    binds+=(--bind "$k:${aged}transform($base key $(printf '%q ' "$SPLIT_DIR" "$k") $qargs)")
+  done
+  seen=$(cat -- "$SPLIT_DIR/notice.txt" 2>/dev/null || true)
   menu_flush
   h=$(split_view "$SPLIT_DIR")
   out=$(FZF_API_KEY=$(cat -- "$SPLIT_DIR/apikey" 2>/dev/null || true) LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse \
           --no-multi --no-input --cycle --with-shell='bash -c' --header="${h#*change-header:}" --ansi --expect="${keys}q" \
           --preview="$base follow $(printf '%q' "$SPLIT_DIR") {1}" --preview-window="right,$pw,follow,wrap" \
-          --bind="enter:${clear}transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
+          --bind="enter:${aged}transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
+  NOTICE_SEEN=$(cat -- "$SPLIT_DIR/notice.txt" 2>/dev/null || true)
+  if [[ $NOTICE_SEEN != "$seen" ]]; then MENU_OLD=$NOTICE_SEEN; fi
   case $rc in
     0) MENU_MSG="" ;;
     1|130) MENU_MSG="" MENU_KEY=none; return 0 ;;
