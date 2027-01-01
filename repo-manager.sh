@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.9.0"
+readonly VERSION="2.10.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1660,6 +1660,7 @@ MENU_ITEMS=(
 )
 MENU_KEY=""
 FZF_OK=0
+FZF_HINT=0 # 1 after suggesting fzf: n declines it
 MENU_MSG="" # what the last key did or why it did nothing, for the next menu screen in fzf
 MENU_COLS=80 # every menu screen fits in this many columns; longer values are cut
 
@@ -1777,6 +1778,8 @@ menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
   echo
 }
 
+menu_unknown_key() { printf '  %sUnknown key.%s\n' "$C_YEL" "$C_RST"; }
+
 fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected options, including the user's own
   local rc=0
   if [[ ${TERM:-dumb} == dumb ]] || ! command -v fzf >/dev/null 2>&1; then return 1; fi
@@ -1784,18 +1787,20 @@ fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected op
   (( rc != 2 ))
 }
 
-menu_optional_tools() { # one line per problem with the optional tools, for the first menu screen
+menu_optional_tools() { # suggests missing or outdated optional tools on the first menu screen -> MENU_MSG, FZF_HINT
   local v
   local -a missing=()
-  if (( USE_FZF )) && ! command -v fzf >/dev/null 2>&1; then missing+=(fzf); fi
+  if (( USE_FZF )) && ! command -v fzf >/dev/null 2>&1; then missing+=(fzf) FZF_HINT=1; fi
   if [[ -z $TIMEOUT_BIN ]]; then missing+=(timeout); fi
   if (( ${#missing[@]} )); then
-    printf 'Not installed: %s%s\n' "${missing[*]}" "$(install_hint "Install with" "${missing[@]}")"
+    MENU_MSG="Not installed: ${missing[*]}$(install_hint "Install with" "${missing[@]}")"
   fi
   if (( USE_FZF && ! FZF_OK )) && v=$(fzf --version 2>/dev/null) && [[ $v =~ ^0\.([0-9]+) ]] && (( BASH_REMATCH[1] < 60 )); then
     # distros often package an old one, so their install command would not help
-    printf 'fzf %s is too old, 0.60 is needed: github.com/junegunn/fzf/releases\n' "${BASH_REMATCH[0]}"
+    MENU_MSG+=${MENU_MSG:+$'\n'}"fzf ${BASH_REMATCH[0]} is too old, 0.60 is needed: github.com/junegunn/fzf/releases"
+    FZF_HINT=1
   fi
+  if (( FZF_HINT )); then MENU_MSG+=$'\n'"fzf gives a better menu. Press n to go without it (sets useFzf to false)."; fi
 }
 
 menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
@@ -2105,7 +2110,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       n) menu_ask '  Exclude (path, repo folder name or glob; empty cancels): ' || continue
          if [[ -n $REPLY ]]; then menu_save exclude add "$REPLY"; fi ;;
       m) if menu_pick_one "stop excluding" "${excl[@]}"; then menu_save exclude remove "$REPLY"; fi ;;
-      *) printf '  %sUnknown key.%s\n' "$C_YEL" "$C_RST" ;;
+      *) menu_unknown_key ;;
     esac
   done
 }
@@ -2473,7 +2478,7 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
   if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
-  MENU_MSG=$(menu_optional_tools)
+  menu_optional_tools
   SELF=$(fullpath "$0")
   SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX")
   while true; do
@@ -2504,8 +2509,10 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
       a) menu_add_source ;;
       c) menu_settings ;;
       d) DRY_RUN=$((1 - DRY_RUN)) ;;
+      n) if (( FZF_HINT )); then menu_save config set useFzf false; FZF_HINT=$DRY_RUN
+         else menu_unknown_key; fi ;;
       u) menu_head "Self-update"; self_update manual ;; # exits after an update, so the new version is started next
-      *) printf '  %sUnknown key.%s\n' "$C_YEL" "$C_RST" ;;
+      *) menu_unknown_key ;;
     esac
     EXIT_CODE=0
   done

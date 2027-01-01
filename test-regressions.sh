@@ -668,9 +668,18 @@ part_install_hints() {
   chmod +x "$S/bin/fzf"
   out=$(TOOL=$S/distro.sh menu ^ 0)
   check "install: old fzf"           has 'fzf 0.38 is too old, 0.60 is needed' "$out"
-  REPO_MANAGER_HOME=$S/hintapp run config set useFzf false >/dev/null 2>&1
+  check "install: old fzf can be declined" has 'Press n to go without it' "$out"
+  rm "$S/bin/fzf"
+  out=$(TOOL=$S/distro.sh menu ^ d ^ n ^ 0)
+  check "fzf declined: dry run saves nothing" test "$(cfg useFzf)" != false
+  out=$(TOOL=$S/distro.sh menu ^ n ^ n ^ 0)
+  check "fzf declined: saved"        test "$(cfg useFzf)" = false
+  check "fzf declined: says so"      has 'Set useFzf = false' "$out"
+  check "fzf declined: menu goes on" test "$(items "$out")" = 51
+  check "fzf declined: n is unknown again" has 'Unknown key' "$out"
   out=$(TOOL=$S/distro.sh menu ^ 0)
-  check "install: useFzf false, fzf not mentioned" hasnt 'fzf 0.38' "$out"
+  check "fzf declined: not suggested again" hasnt fzf "$out"
+  check "fzf declined: timeout still is" has 'Not installed: timeout. ' "$out"
 }
 
 # menu parts need a terminal, which python3 provides
