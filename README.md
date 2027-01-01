@@ -93,6 +93,8 @@ Run it with no command in a terminal. Every key acts immediately, without Enter.
 - **fzf split** (`config set fzfLayout split`): the menu stays on the left and each command's output streams in beside it, as in the demo above.
 - **printed** (no `fzf`, or `config set useFzf false`): the menu is printed after every command.
 
+In `fzf`, short messages such as `Set jobs = 8`, or why a value was rejected, appear in the menu itself: in the header, or above the output in the split layout.
+
 From the menu you can also add sources (a short form: directory with Tab completion, name, search depth; Esc goes back at any step), rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
 
 ![The interactive menu in fzf: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)

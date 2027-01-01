@@ -137,6 +137,7 @@ has() { grep -qF -- "$1" <<<"$2"; }
 hasnt() { ! grep -qF -- "$1" <<<"$2"; }
 at_prompt() { tr -d '\r' <<<"$1" | tail -n 4 | grep -q '0  Exit'; } # the menu was printed again, instead of having exited
 widest() { python3 -I -c 'import re, sys; print(max(len(l) for l in re.sub(r"\x1b\[[0-9;?]*[a-zA-Z]|\r", "", sys.stdin.read()).splitlines()))' <<<"$1"; }
+no_line() { ! sed $'s/\x1b\\[[0-9;?]*[a-zA-Z]//g; s/\r//g' <<<"$2" | grep -q -- "^$1"; } # fzf draws inside its frame, so a line starting with it was printed
 items() { grep -cE '^ +[0-9a-z]  ' <<<"$1"; }
 heads() { tr -d '\r' <<<"$2" | grep -cE "^  $1\$"; } # "  Pull" alone on a line: the title printed when a command runs
 status_is() { grep 'Sources:' <<<"$2" | tail -1 | grep -qF -- "$1  "; }
@@ -876,6 +877,11 @@ part_fzf_settings() {
   out=$(fzf_menu c '@Settings' 2 '\x15' '9\r' '@Settings' '\x1b' '@Repo Manager' 0)
   check "fzf: settings in fzf"         test "$(jq .settings.jobs "$REPO_MANAGER_HOME/config.json")" = 9
   check "fzf: settings, no printed list" test "$(items "$out")" = 0
+  check "fzf: saved setting, shown"    has 'Set jobs = 9' "$out"
+  check "fzf: saved setting, no line"  no_line 'Set jobs' "$out"
+  out=$(fzf_menu c '@Settings' 2 '\x15' '99\r' '@Settings' x '@Settings' '\x1b' '@Repo Manager' 0)
+  check "fzf: rejected value, shown"   has 'error: jobs must be 1-64' "$out"
+  check "fzf: rejected value, no line" no_line 'error: jobs' "$out"
   MENU_OPTS=(--color always)
   out=$(fzf_menu c '@Settings' '\x1b' '@Repo Manager' 0)
   MENU_OPTS=()
@@ -916,6 +922,14 @@ part_fzf_split() {
   check "fzf split: Enter, no usage"   hasnt 'USAGE' "$out"
   out=$(fzf_menu c '@Settings' l '@Settings' '\x1b' '@Repo Manager' 0)
   check "settings: layout cycles"      test "$(jq -r .settings.fzfLayout "$REPO_MANAGER_HOME/config.json")" = list
+  # with no sources, s and e say so above the output, not in lines that pile up over the menu
+  export REPO_MANAGER_HOME=$S/nosources
+  run config set fzfLayout split >/dev/null 2>&1
+  for k in s e; do
+    out=$(fzf_menu "$k" '@Repo Manager' 0)
+    check "fzf split: $k without sources, shown" has ' No sources yet: press a to add one. ' "$out"
+    check "fzf split: $k without sources, no line" no_line 'No sources yet' "$out"
+  done
 }
 
 # --- run them: "test-regressions.sh [PART...]", all by default; the slowest first

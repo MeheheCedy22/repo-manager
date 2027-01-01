@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.6.5"
+readonly VERSION="2.7.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1624,6 +1624,7 @@ MENU_ITEMS=(
 )
 MENU_KEY=""
 FZF_OK=0
+MENU_MSG="" # what the last key did or why it did nothing, for the next menu screen in fzf
 MENU_COLS=80 # every menu screen fits in this many columns; longer values are cut
 
 menu_head() { printf '\n  %s%s%s\n' "$C_BLD" "$1" "$C_RST"; }
@@ -1705,6 +1706,26 @@ menu_print() { # the full menu, when fzf is not usable or turned off
   echo
 }
 
+menu_say() { # a quick command: with fzf its messages go to the next menu screen, as lines above fzf would pile up
+  local c rc=0
+  if (( ! FZF_OK )); then ( "$@" ) || rc=$?; return "$rc"; fi # a subshell both ways: an error must not close the menu
+  MENU_MSG=$("$@" 2>&1) || rc=$?
+  for c in "$E_RED" "$E_YEL" "$E_RST" "$C_DRY" "$C_RST"; do
+    if [[ -n $c ]]; then MENU_MSG=${MENU_MSG//"$c"/}; fi
+  done
+  MENU_MSG=${MENU_MSG%$'\n'Try *} # no "Try --help" in the menu
+  MENU_MSG=${MENU_MSG#"${MENU_MSG%%[! ]*}"}
+  return "$rc"
+}
+
+menu_msg_color() { # errors, warnings and the rest differ
+  case $MENU_MSG in
+    *error:*) printf '%s' "$C_RED" ;;
+    *warning:*|"Nothing to "*|"No sources "*|--path*) printf '%s' "$C_YEL" ;;
+    *) printf '%s' "$C_GRN" ;;
+  esac
+}
+
 menu_flush() { # forget keys pressed while the last command ran, so a stray key cannot start the next one
   local rest
   read -rs -n 1000 -t 0.01 rest || true
@@ -1712,6 +1733,7 @@ menu_flush() { # forget keys pressed while the last command ran, so a stray key 
 
 menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
   local rest
+  if [[ -n $MENU_MSG ]]; then printf '  %s\n' "$MENU_MSG"; MENU_MSG=""; fi # fzf failed
   menu_flush
   read -rs -n 1 -p "  $C_CYN$SYM_PROMPT$C_RST " MENU_KEY || return 1
   read -rs -n 8 -t 0.01 rest || true # rest of a multi-byte key: arrows, accented letters
@@ -1739,12 +1761,16 @@ menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> M
     input+=$l$'\n'
     keys+=$k,
   done
+  if [[ -n $MENU_MSG ]]; then
+    c=$(menu_msg_color)
+    while IFS= read -r l; do header+=$'\n'$c$(fit "$l" $((MENU_COLS - 4)))$C_RST; done <<<"$MENU_MSG"
+  fi
   menu_flush
   out=$(LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse --no-multi --no-preview --no-input --cycle --ansi \
           --header="$header" --expect="${keys}q" <<<"${input%$'\n'}") || rc=$?
   case $rc in
-    0) ;;
-    1|130) MENU_KEY=none; return 0 ;;
+    0) MENU_MSG="" ;;
+    1|130) MENU_MSG="" MENU_KEY=none; return 0 ;;
     *) FZF_OK=0; return 1 ;;
   esac
   k=${out%%$'\n'*}
@@ -1801,8 +1827,8 @@ menu_select_sources() { # sets FILTER_SOURCES for this session only; empty means
   local line name path depth enabled s i rc=0 same=1 nw=0 title="Select sources" all_hint="all enabled"
   local -a names=() paths=() on=() picked=()
   local -A current=() marked=() chosen=()
-  if (( ${#PATHS[@]} )); then note "--path is in use, so sources do not apply."; return 0; fi
-  if (( ${#SRC_LINES[@]} == 0 )); then note "No sources yet: press a to add one."; return 0; fi
+  if (( ${#PATHS[@]} )); then menu_say note "--path is in use, so sources do not apply."; return 0; fi
+  if (( ${#SRC_LINES[@]} == 0 )); then menu_say note "No sources yet: press a to add one."; return 0; fi
   for s in "${FILTER_SOURCES[@]}"; do current[$s]=1; done
   for line in "${SRC_LINES[@]}"; do
     IFS=$'\t' read -r name path depth enabled <<<"$line"
@@ -1826,7 +1852,7 @@ menu_enable_sources() { # saves which sources are enabled: used by plain command
   local line name path depth enabled i rc=0 nw=0 title="Enable sources (saved)" all_hint="all" list=""
   local -a names=() paths=() on=() picked=()
   local -A marked=() chosen=()
-  if (( ${#SRC_LINES[@]} == 0 )); then note "No sources yet: press a to add one."; return 0; fi
+  if (( ${#SRC_LINES[@]} == 0 )); then menu_say note "No sources yet: press a to add one."; return 0; fi
   for line in "${SRC_LINES[@]}"; do
     IFS=$'\t' read -r name path depth enabled <<<"$line"
     if [[ $enabled == true ]]; then marked[${#names[@]}]=1; fi
@@ -1843,7 +1869,7 @@ menu_enable_sources() { # saves which sources are enabled: used by plain command
   ( json_edit "$CONFIG_FILE" --arg on "$list" \
       '($on | split("\n")) as $on | .sources |= map(.name as $n | .enabled = any($on[]; . == $n))' ) || return 0
   printf -v list '%s, ' "${picked[@]}"
-  note "Enabled: ${list%, }"
+  menu_say note "Enabled: ${list%, }"
 }
 
 menu_rescan() { # finds repositories added to or removed from the sources and records them in state.json
@@ -1920,11 +1946,10 @@ menu_add_source() { # a short form: directory, name, depth; Esc goes back at eve
   done
   echo
   if (( DRY_RUN )); then
-    printf '  %sDry run: would add source %s -> %s%s\n' "$C_DRY" "$name" "$abs" "$C_RST"
+    menu_say printf '  %sDry run: would add source %s -> %s%s\n' "$C_DRY" "$name" "$abs" "$C_RST"
     return 0
   fi
-  # subshell: a rejected value must not close the menu
-  if ( source_add_impl "$name" "$abs" "$depth" ) && (( ${#FILTER_SOURCES[@]} )); then FILTER_SOURCES+=("$name"); fi
+  if menu_say source_add_impl "$name" "$abs" "$depth" && (( ${#FILTER_SOURCES[@]} )); then FILTER_SOURCES+=("$name"); fi
 }
 
 # key|config key|kind|prompt: the settings screen; kind is num, bool, text or list (empty clears a list)
@@ -1943,27 +1968,25 @@ SETTING_ITEMS=(
   "w|queueDelaySeconds|num|Seconds to undo a queued command, and the pause before it runs, 0-60"
 )
 
-menu_save() { # what to run, as words: shows it in a dry run; a subshell, because a rejected value must not close the menu
+menu_save() { # what to run, as words: shows it in a dry run; its messages go through menu_say
   if (( DRY_RUN )); then
-    printf '  %sDry run: would run %s %s%s\n' "$C_DRY" "$PROG" "$*" "$C_RST"
+    menu_say printf '  %sDry run: would run %s %s%s\n' "$C_DRY" "$PROG" "$*" "$C_RST"
     return 0
   fi
-  case $1 in
-    config) ( SUBARGS=("${@:2}"); cmd_config ) || true ;;
-    source) ( SUBARGS=("${@:2}"); cmd_source ) || true ;;
-    exclude) ( SUBARGS=("${@:2}"); cmd_exclude ) || true ;;
-  esac
+  menu_say menu_run "$@" || true
 }
+
+menu_run() { SUBARGS=("${@:2}"); "cmd_$1"; } # for menu_say, which runs it in a subshell: config, source or exclude, and its words
 
 menu_pick_one() { # title, then items -> REPLY = the picked item; non-zero if cancelled
   local i n title=$1
   shift
-  if (( $# == 0 )); then note "Nothing to $title."; return 1; fi
+  if (( $# == 0 )); then menu_say note "Nothing to $title."; return 1; fi
   for ((i = 1; i <= $#; i++)); do printf '   %s%2d%s  %s\n' "$C_CYN" "$i" "$C_RST" "$(fit "${!i}" $((MENU_COLS - 7)))"; done
   menu_ask "  Number to ${title} (empty cancels): " || return 1
   n=$REPLY
   if [[ -z $n ]]; then return 1; fi
-  if ! is_uint "$n" || ! in_range "$((10#$n))" 1 "$#"; then err "no such number: $n"; return 1; fi
+  if ! is_uint "$n" || ! in_range "$((10#$n))" 1 "$#"; then menu_say err "no such number: $n"; return 1; fi
   n=$((10#$n))
   REPLY=${!n}
 }
@@ -1986,6 +2009,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       srcs+=("${line%%$'\t'*}")
       on+="${line%%$'\t'*}$([[ $line == *$'\t'true ]] || printf ' (off)'), "
     done
+    on=${on%, }
     printf -v val '%s, ' "${excl[@]}"
     val=${val%, }
     rows=()
@@ -1993,7 +2017,7 @@ menu_settings() { # every setting, source and exclusion in config.json; changes 
       IFS='|' read -r k name _ <<<"${SETTING_ITEMS[i]}"
       rows+=("$k|$name|${vals[i]:-(none)}")
     done
-    rows+=("-|Sources|" "a|Add source|" "e|Enable sources|${on%, }" "x|Remove source|"
+    rows+=("-|Sources|" "a|Add source|" "e|Enable sources|${on:-(none)}" "x|Remove source|"
            "-|Exclusions|" "n|Add exclusion|" "m|Remove exclusion|${val:-(none)}" "-||" "0|Back|")
     if (( FZF_OK )) && menu_fzf "$C_BLD$C_CYN" "$title"$'\n'"Esc goes back" "${rows[@]}"; then
       :
@@ -2305,7 +2329,7 @@ split_helper() { # internal, started by fzf: "key DIR KEY ARGS..." and "queue DI
 }
 
 menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
-  local item k l h w input="" keys="" out rc=0 run base status pw qargs=""
+  local item k l h w input="" keys="" out rc=0 run base status pw qargs="" clear=""
   local -a args=() binds=()
   # the session's choices, for the commands started beside the menu
   for k in "${FILTER_SOURCES[@]}"; do args+=(-s "$k"); done
@@ -2320,13 +2344,14 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
   if (( PULL_FETCH )); then args+=(--fetch); fi
   if (( ${#args[@]} )); then qargs=$(printf '%q ' "${args[@]}"); fi # printf on no arguments would still print ''
   base=$(printf '%q ' bash "$SELF" -- __split)
+  if (( ! QUEUE )); then clear="change-preview-label()+"; fi # the message of the last key; the queue sets its own
   w=$(menu_label_width "${MENU_ITEMS[@]}")
   for item in "${MENU_ITEMS[@]}"; do
     IFS='|' read -r k l h <<<"$item"
     if [[ $k == - ]]; then continue; fi
     printf -v input '%s%s  %-*s\n' "$input" "$k" "$w" "$l"
     if [[ $k == [1-9] ]]; then
-      binds+=(--bind "$k:transform($base key $(printf '%q ' "$SPLIT_DIR" "$k") $qargs)")
+      binds+=(--bind "$k:${clear}transform($base key $(printf '%q ' "$SPLIT_DIR" "$k") $qargs)")
     else
       keys+=$k,
     fi
@@ -2346,22 +2371,29 @@ menu_split() { # the menu in fzf with the output beside it -> MENU_KEY ("none" =
     binds+=(--listen --bind "start:execute-silent($base port $k)"
             --bind "bspace:transform($base queue $k last)" --bind "del:transform($base queue $k first)"
             --bind "ctrl-x:transform($base queue $k all)" --bind "esc:transform($base queue $k esc)")
-    if [[ -e $SPLIT_DIR/notice ]]; then binds+=(--preview-label="$(<"$SPLIT_DIR/notice")"); fi
   else
     rm -f -- "$SPLIT_DIR/qdelay"
   fi
   l=$((l + $(split_frame)))
   pw=$(split_pw "$(term_cols)" "$l")
   binds+=(--bind "resize:transform($base size $l)")
+  if [[ -n $MENU_MSG ]]; then # one line, and without the ~ that delimits the label in split_view
+    k=${MENU_MSG//$'\n'/  }
+    split_notice "$SPLIT_DIR" "$(menu_msg_color)" "$(fit "${k//\~/-}" $((pw > 24 ? pw - 8 : 16)))"
+  fi
+  if [[ -e $SPLIT_DIR/notice ]]; then
+    binds+=(--preview-label="$(<"$SPLIT_DIR/notice")")
+    if (( ! QUEUE )); then rm -f -- "$SPLIT_DIR/notice"; fi # shown once: the next command's key clears it
+  fi
   menu_flush
   h=$(split_view "$SPLIT_DIR")
   out=$(FZF_API_KEY=$(cat -- "$SPLIT_DIR/apikey" 2>/dev/null || true) LC_ALL=$USER_LC_ALL fzf --height='~100%' --layout=reverse \
           --no-multi --no-input --cycle --with-shell='bash -c' --header="${h#*change-header:}" --ansi --expect="${keys}q" \
           --preview="$base follow $(printf '%q' "$SPLIT_DIR") {1}" --preview-window="right,$pw,follow,wrap" \
-          --bind="enter:transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
+          --bind="enter:${clear}transform($run)" "${binds[@]}" <<<"${input%$'\n'}") || rc=$?
   case $rc in
-    0) ;;
-    1|130) MENU_KEY=none; return 0 ;;
+    0) MENU_MSG="" ;;
+    1|130) MENU_MSG="" MENU_KEY=none; return 0 ;;
     *) FZF_OK=0; return 1 ;;
   esac
   k=${out%%$'\n'*}
