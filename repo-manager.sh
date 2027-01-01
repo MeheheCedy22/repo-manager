@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.15.0"
+readonly VERSION="2.15.1"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1734,7 +1734,8 @@ menu_status() { # plain text: what the next command runs on, and whether it is a
     for line in "${SRC_LINES[@]}"; do
       if [[ $line == *$'\t'true ]]; then n=$((n + 1)); fi
     done
-    on="Sources: all enabled ($n)"
+    on="Sources: $n of ${#SRC_LINES[@]} enabled"
+    if (( n == ${#SRC_LINES[@]} )); then on="Sources: all enabled ($n)"; fi
   fi
   printf '%s  %s  Dry run: %s' "$(fit "$on" $((MENU_COLS - 18)))" "$SEP" "$( ((DRY_RUN)) && echo on || echo off )"
 }

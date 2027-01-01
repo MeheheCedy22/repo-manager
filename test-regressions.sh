@@ -888,7 +888,7 @@ part_menu_select() {
   # --- select sources, built-in picker
   pick_sources pickapp
   out=$(plain_menu 0)
-  check "select: starts with all enabled" status_is 'all enabled (2)' "$out"
+  check "select: starts with the enabled ones" status_is 'Sources: 2 of 3 enabled' "$out"
   out=$(plain_menu s '2\n' ^ 8 ^ 0)
   check "select: one source"            status_is 'Sources: b' "$out"
   check "select: it runs on that source" has /pick/b/rb "$out"
@@ -899,9 +899,9 @@ part_menu_select() {
   check "select: runs on the second"    has /pick/c/rc "$out"
   check "select: not on the rest"       hasnt /pick/b/rb "$out"
   out=$(plain_menu s '1,2\n' ^ 0)
-  check "select: all enabled means no filter" status_is 'all enabled (2)' "$out"
+  check "select: all enabled means no filter" status_is 'Sources: 2 of 3 enabled' "$out"
   out=$(plain_menu s '2\n' ^ s 'a\n' ^ 0)
-  check "select: a resets to all"       status_is 'all enabled (2)' "$out"
+  check "select: a resets to enabled"       status_is 'Sources: 2 of 3 enabled' "$out"
   out=$(plain_menu s '2\n' ^ s 'x\n' ^ 0)
   check "select: bad number is reported" has 'no such number' "$out"
   check "select: bad number keeps it"   status_is 'Sources: b' "$out"
@@ -929,13 +929,14 @@ part_menu_enable() {
   run source disable c >/dev/null 2>&1
   out=$(plain_menu e '2 3\n' ^ 0)
   check "enable: saved to config"       test "$(enabled_list)" = "b c"
-  check "enable: used right away"       status_is 'all enabled (2)' "$out"
+  check "enable: used right away"       status_is 'Sources: 2 of 3 enabled' "$out"
   out=$(plain_menu e '\n' ^ 0)
   check "enable: next start marks them" has '[x]  b' "$out"
   check "enable: and not the others"    has '[ ]  a' "$out"
   check "enable: empty keeps it"        test "$(enabled_list)" = "b c"
   out=$(plain_menu e 'a\n' ^ 0)
   check "enable: a enables all"         test "$(enabled_list)" = "a b c"
+  check "enable: all only when every source is" status_is 'Sources: all enabled (3)' "$out"
 }
 
 part_menu_rescan() {
@@ -1023,7 +1024,7 @@ part_fzf_select_keys() {
   # --- real fzf: Esc and Ctrl-A while selecting sources
   pick_sources fzfapp
   out=$(fzf_menu s '@Select sources' '\x1b' '@Repo Manager' 0)
-  check "fzf: Esc keeps the selection" status_is 'all enabled (2)' "$out"
+  check "fzf: Esc keeps the selection" status_is 'Sources: 2 of 3 enabled' "$out"
   out=$(fzf_menu s '@Select sources' '\x01' '\r' '@Repo Manager' 0)
   check "fzf: Ctrl-A toggles all"      status_is 'Sources: c' "$out"
   check "fzf: nothing is saved"        test "$before" = "$(cksum <"$REPO_MANAGER_HOME/config.json")"
