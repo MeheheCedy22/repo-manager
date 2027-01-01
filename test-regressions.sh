@@ -611,7 +611,7 @@ part_install_hints() {
   rm "$S/bin/jq"
   hint() { # os-release text -> what the tool says without jq
     printf '%b' "$1" >"$S/os-release"
-    bash "$S/distro.sh" --color never list 2>&1 | sed 's/sudo //'
+    bash "$S/distro.sh" --color never list 2>&1 | sed 's/sudo //; 1q'
   }
   m='error: missing required tool(s): jq'
   check "install: debian"            test "$(hint 'ID=debian\n')" = "$m. Install with: apt install jq"
@@ -634,6 +634,7 @@ part_install_hints() {
     out=$(tool $k)
     check "tools: $k without git"    test $? = 0
   done
+  check "tools: without git, only help is suggested" grep -qxF "Until then you can still run 'distro-tool.sh --help'." <<<"$(tool status)"
   check "tools: status needs git"    grep -qF 'missing required tool(s): git' <<<"$(tool status)"
   check "tools: self-update needs git" grep -qF 'missing required tool(s): git' <<<"$(tool self-update)"
   mv "$S/bin/jq" "$S/bin/jq.off"
@@ -646,6 +647,7 @@ part_install_hints() {
   check "tools: both are named"      grep -qF 'missing required tool(s): git jq' <<<"$(tool list)"
   check "tools: config needs only jq" grep -qxF 'error: missing required tool(s): jq' <<<"$(tool config show)"
   mv "$S/bin/git.off" "$S/bin/git"
+  check "tools: without jq, self-update and help are suggested" grep -qxF "Until then you can still run 'distro-tool.sh self-update', then 'distro-tool.sh --help'." <<<"$(tool list)"
   # self-update without jq, in a clone that is 1 commit behind
   git init -q --bare "$S/hint-remote.git"
   git -C "$S/hint-remote.git" symbolic-ref HEAD refs/heads/main

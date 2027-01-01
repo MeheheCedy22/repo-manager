@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.14.0"
+readonly VERSION="2.15.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -369,23 +369,31 @@ install_hint() { # text, tools -> ". text: command", or nothing if the distro is
   if [[ -n $cmd ]]; then printf '. %s: %s' "$1" "$cmd"; fi
 }
 
+tools_die() { # message, tools it is about: fatal, but names the commands that work without them
+  local cmds="'$PROG --help'"
+  err "$1"
+  if [[ " ${*:2} " != *" git "* ]] && command -v git >/dev/null 2>&1; then cmds="'$PROG self-update', then $cmds"; fi
+  echo "Until then you can still run $cmds." >&2
+  exit 1
+}
+
 require_tools() { # tools among git and jq: dies if one is missing or too old
   local t v
   local -a missing=()
   for t in "$@"; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
-  if (( ${#missing[@]} )); then die "missing required tool(s): ${missing[*]}$(install_hint "Install with" "${missing[@]}")"; fi
+  if (( ${#missing[@]} )); then tools_die "missing required tool(s): ${missing[*]}$(install_hint "Install with" "${missing[@]}")" "${missing[@]}"; fi
 
   for t in "$@"; do
     v=$("$t" --version)
     if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
       case $t in
         git) if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 23) )); then
-               die "git >= 2.23 is required (found: $v)$(install_hint "Update with" git)"
+               tools_die "git >= 2.23 is required (found: $v)$(install_hint "Update with" git)" git
              fi ;;
         jq) if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 6) )); then
-              die "jq >= 1.6 is required (found: $v)$(install_hint "Update with" jq)"
+              tools_die "jq >= 1.6 is required (found: $v)$(install_hint "Update with" jq)" jq
             fi ;;
       esac
     fi
