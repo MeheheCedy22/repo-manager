@@ -8,7 +8,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected. The checks are grouped in `part_*` functions that run in parallel, each with its own `$S`, `HOME` and process, so a part must set up everything it uses; add new parts to `PARTS`. `bash test-regressions.sh PART...` runs only those.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
-- `docs/*.svg` - README screenshots, and `docs/demo.svg`, an animated recording (frames shown with CSS keyframes): real terminal screens captured in `tmux` (default fzf look, no `FZF_DEFAULT_OPTS` or `PROMPT_COMMAND`) from a demo sandbox with made-up repos, never from real ones. Regenerate them when the output they show changes.
+- `docs/*.svg` - README screenshots, and `docs/demo.svg`, an animated recording (frames shown with CSS keyframes): real terminal screens captured in `tmux` (default fzf look, no `FZF_DEFAULT_OPTS` or `PROMPT_COMMAND`) from a demo sandbox with made-up repos, never from real ones. Regenerate them when the output they show changes. `menu-split.svg`, `settings.svg` and `demo.svg` show the default split layout, `menu-fzf.svg` the list layout, `menu.svg` the printed menu.
 - Runtime data lives outside the repo in `~/.repo-manager/` (override with `$REPO_MANAGER_HOME`): `config.json`, `state.json`, `logs/`, `lock/`.
 
 ## Requirements
@@ -71,7 +71,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 ## Conventions and gotchas
 
 - Script runs with `set -Eeuo pipefail` and `inherit_errexit`. Use `if` instead of a trailing `[[ ]] && cmd`, use `x=$((x+1))` instead of a bare `((x++))`, and split `local x; x=$(...)`.
-- Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`/`usage_err` exit directly.
+- Command functions never return non-zero for "expected" failures; they set the global `EXIT_CODE`. Only `die`, `usage_err` and `tools_die` exit directly.
 - Workers run with `set +e` and `trap - ERR`; they must never abort the other repos. A missing result file is turned into an error entry by `synth_crash`.
 - Never use `mkdir` as a lock: uutils coreutils (Ubuntu 26.04) `mkdir` can succeed in two processes at once. Use `claim FILE`, which relies on bash's noclobber (`O_EXCL`). The run lock is the `lock/pid` file claimed this way; the `lock/` dir stays for compatibility.
 - Network calls take one of `HOST_SLOTS` (8) per-host slots (files claimed with `claim` in `$TMP/hosts/<host>/`), whatever `--jobs` is: sshd drops connections past its default `MaxStartups` of 10. A dropped connection (`kex_exchange_identification`, `Connection closed by`) is retried once after a random 2-4 s.
@@ -89,10 +89,20 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - Convert user paths with `fullpath` (may not exist yet) or `abspath` (must be an existing directory). Never use a bare `cd` on a relative path: with `CDPATH` set it goes elsewhere and prints the directory.
 - Menu prompts use `menu_ask`, which runs `read -e` with `USER_LC_ALL`: under `LC_ALL=C`, readline garbles non-ASCII input. It points `INPUTRC` at a session file in `$SPLIT_DIR` that includes the user's own inputrc and binds a lone Esc (emacs mode only) to end the line with `^]`; `menu_ask` then returns non-zero, which every caller treats as "go back". Run anything that can `die` or `usage_err` from the menu in a subshell, or it closes the menu.
 - Missing tools: `install_cmd` maps `ID`/`ID_LIKE` from `/etc/os-release` (or macOS) to an install command and prints nothing for an unknown distro. Required tools use it in `require_tools`, which `main` calls with only what the command uses (`self-update` needs just `git`; add new commands to that `case`); optional ones only in `menu_optional_tools` when the menu opens (a missing or old fzf is asked about before the first menu: `n` saves `useFzf` false), so CLI output stays the same. Suggest only, never install.
+- Error hints: `usage_err` points to `--help` and, outside the menu, to `self-update` (`update_hint`), because the command may be newer than the installed version. `tools_die` names the commands that still work without the missing tool. Hints go to stderr and never follow a command that worked.
 - Run quick menu actions that only print a message (`note`, `err`, `menu_save`) through `menu_say`. With fzf the message is kept in `MENU_MSG` and shown on the next screen: a header line in `menu_fzf`, the label above the output in `menu_split`. New ones are marked `SYM_NEW`; afterwards `MENU_OLD` keeps the last one on screen as `old:` until another replaces it (`NOTICE_SEEN` tells whether the queue wrote a notice meanwhile). Lines printed between two fzf screens pile up above the menu.
 - `fzf` inherits the user's `FZF_DEFAULT_OPTS`, which may contain `--multi`, a height or a preview. Set what each call depends on (`--no-multi`, `--height`, `--no-preview`) and leave the look alone. If `fzf` is missing, too old or rejects its options (exit 2), fall back to the printed menu.
 - shellcheck: the `disable=SC2016` and `SC2329` directives must stay above the first command to count as file-wide.
 - Cleanup: the EXIT trap only acts in the main shell (`BASHPID == MAIN_PID`) and kills the whole process tree of running workers via `kill_tree`.
+
+## Decisions
+
+| Decision | Why |
+|---|---|
+| `fzfLayout` defaults to `split` (2.11.0), also for configs that never set it | the owner asked for it: an approved exception to rule 9; a saved `list` is kept |
+| Missing tools are suggested, never installed | the tool must not change the system or ask for sudo |
+| An outdated fzf gets a link to its releases page, not an install command | many distros package one older than 0.60 |
+| Commands that work print no hints | scripts, cron mail and `--json` stay clean |
 
 ## Testing
 
@@ -105,8 +115,17 @@ No test framework; use a throwaway sandbox with file-based remotes (set `REPO_MA
 
 Menu checks need a terminal, so `test-regressions.sh` uses `python3` to provide one (test only; they are skipped without it). With fzf, a command leads back to fzf, not to the prompt, so those checks wait for `@Repo Manager` instead of `^`. They send each key once the screen has been quiet, because keys sent all at once get lost when readline switches terminal modes, and the menu deliberately forgets keys pressed while a command runs. Where fzf is missing, the suite puts a fake one in `PATH`, so menus open without the question about it. A bogus `FZF_DEFAULT_OPTS` forces the fallback menu even where `fzf` is installed.
 
+Also run the suite with the oldest supported jq and without fzf, by putting another directory first in `PATH` (a jq 1.6 binary), or a `PATH` of symlinks to everything except fzf. jq 1.8 alone hid a bug that broke `source list` on 1.6.
+
+A new check proves something only if it fails on the old script: run the new suite next to the previous `repo-manager.sh` once. Strip escape codes before matching fzf output, because colors split borders from text.
+
+README images: a sandbox with a fake `ssh` that serves bare repos per host, `tmux capture-pane -e` at 80 columns (110x23 for the split layout), then a small script that turns the ANSI screen into SVG. Check that no image contains a real name or path.
+
+Not covered by any test so far: real SSH hosts, macOS, and the install suggestions on real distros other than Fedora (the suite fakes `os-release`).
+
 SSH itself is not covered by the sandbox; a fake hanging `GIT_SSH_COMMAND` (e.g. `sleep 60 #`) verifies the timeout path.
 
 ## Roadmap
 
+- [ ] Add the scripts that generate `docs/*.svg` to the repo (they are not in it yet).
 - Possible opt-in features (not implemented, ask first): pushing new local branches, creating local branches for remote-only ones, treating untracked files as dirty.
