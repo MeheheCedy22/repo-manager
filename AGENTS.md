@@ -4,7 +4,7 @@ Bash tool that fetches, pulls, pushes and inspects many local git repositories a
 
 ## Layout
 
-- `repo-manager.sh` - the whole tool (single file, v2.6.4). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
+- `repo-manager.sh` - the whole tool (single file, v2.6.5). Bump `VERSION` with every change: major for major changes, minor for features, patch for bug fixes.
 - `test-regressions.sh` - regression checks; runs only in its own temp dir, with `HOME` redirected. The checks are grouped in `part_*` functions that run in parallel, each with its own `$S`, `HOME` and process, so a part must set up everything it uses; add new parts to `PARTS`. `bash test-regressions.sh PART...` runs only those.
 - `AGENTS.md` - this file. `CLAUDE.md` only imports it.
 - `README.md` (user docs), `LICENSE` (MIT), `.github/workflows/ci.yml` (runs `bash -n`, shellcheck and the regression suite). Keep the README in sync when commands or options change.
@@ -79,6 +79,7 @@ v1 files (`BaseDirs`, `ExceptedRepos`, Bitbucket keys) are migrated automaticall
 - `export LC_ALL=C` is set after UI setup so git messages can be pattern-matched in `classify_git_error`. Add new patterns there rather than parsing raw git output elsewhere.
 - Reading TSV with `IFS=$'\t' read` collapses empty fields. Make every column non-empty or use `\x1f`.
 - In jq, `.enabled // true` turns `false` into `true`. Use `if .enabled == false then ...`.
+- Never name a jq variable after a jq keyword (`$def`, `$end`, `$label`...): jq 1.6 rejects it, 1.7 and later accept it.
 - Use `in_range VALUE MIN MAX` for numeric validation instead of `A && B || C`.
 - `completion` prints a bash completion script (`completion_script`) before any setup: no app dir, config or log. It reads `config.json` itself for source names and exclusions. When adding a command, subcommand, option or `config set` key, add it there too (the suite checks that every option `parse_args` takes is listed).
 - Self-update (`self_update`) fast-forwards the clone the script lives in (symlinks followed), only with plain git and the same safety rules as `w_pull`, then exits. Automatic only at menu start (not with `-n`, not when `settings.selfUpdate` is false), never for CLI commands; menu key `u` and the `self-update` command run it on demand. `test-regressions.sh` runs a copy of the script outside any clone so tests never update this checkout.

@@ -462,6 +462,8 @@ part_report() {
   out=$(run source list 2>/dev/null)
   check "source list: columns line up"  test "$(awk '{ print index($0, "/") }' <<<"${out//PATH/\/}" | sort -u | wc -l)" = 1
   check "source list: default depth shown" grep -qE '^a-source-name-longer-than-14 +true +[0-9]+ \(default\) ' <<<"$out"
+  # jq 1.6 rejects its own keywords as variable names; newer versions accept them
+  check "jq: no keyword used as a variable name" test -z "$(grep -nE '(as|--arg|--argjson|--slurpfile|--rawfile) +\$?(def|if|then|else|elif|end|and|or|not|as|reduce|foreach|try|catch|label|import|include|__loc__)\b' "$TOOL")"
   repo longbranch
   behind_branch "$S/longbranch/r" feature/a-branch-name-longer-than-24
   out=$(run status -p "$S/longbranch" 2>/dev/null)

@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.6.4"
+readonly VERSION="2.6.5"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -1519,8 +1519,8 @@ cmd_source() {
       local n p d e ex full line wn=4 we=7 wd=5 # header widths: NAME ENABLED DEPTH
       local -a rows=()
       # a source without its own depth shows the default from settings.maxDepth, marked as such
-      mapfile -t rows < <(jq -r --argjson d "$DEF_DEPTH" '((.settings // {}).maxDepth // $d) as $def | .sources[] |
-        [.name, .path, (if .maxDepth == null then "\($def) (default)" else (.maxDepth | tostring) end),
+      mapfile -t rows < <(jq -r --argjson d "$DEF_DEPTH" '((.settings // {}).maxDepth // $d) as $depth | .sources[] |
+        [.name, .path, (if .maxDepth == null then "\($depth) (default)" else (.maxDepth | tostring) end),
          (if .enabled == false then "false" else "true" end)] | @tsv' "$CONFIG_FILE")
       # each column is as wide as its longest value or header
       for line in "${rows[@]}"; do
