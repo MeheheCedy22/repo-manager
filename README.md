@@ -11,7 +11,7 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - **Safe by design.** Fast-forward only, never forces, never touches a dirty working tree or one in the middle of a merge, rebase or bisect. See [Safety](#safety).
 - **Every branch, not just the checked-out one.** Branches that are behind are fast-forwarded without touching your working tree; branches that are ahead are pushed to their upstream.
 - **Fast.** 16 repositories at a time, at most 8 connections per host so servers do not drop them, and a host that is down costs one timeout per run, not one per repository.
-- **An interactive menu.** One key per command, in `fzf` or printed. The split layout keeps the menu on the left and streams each command's output beside it. Every setting, source and exclusion can be changed from the menu.
+- **An interactive menu.** One key per command, in `fzf` or printed. By default `fzf` keeps the menu on the left and streams each command's output beside it. Every setting, source and exclusion can be changed from the menu.
 - **Scriptable.** `--json` output, meaningful exit codes, `--dry-run`, and tab completion for commands, options and your source names.
 - **One Bash file.** Needs only bash, git and jq; `fzf` is optional. It keeps itself up to date from its own git clone.
 
@@ -32,7 +32,15 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - jq >= 1.6
 - optional: `timeout` (or `gtimeout`) and `fzf` >= 0.60 for the menu
 
-If a tool is missing, repo-manager suggests the install command for your system (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS and their derivatives, or macOS). Each command only asks for what it uses: `report`, `source`, `exclude` and `config` work without `git`, and `self-update` works without `jq` (it then uses the default network settings instead of `config.json`). The error also names what still works meanwhile. It never installs anything itself. Optional tools are only mentioned when the menu opens; without `fzf`, you are asked before the menu opens: `n` keeps the printed menu for good (it sets `useFzf` to `false`), any other key just opens the menu.
+If a tool is missing or too old, repo-manager suggests the install command for your system (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS and their derivatives, or macOS) and names what still works meanwhile. It never installs anything itself:
+
+```
+error: missing required tool(s): jq. Install with: sudo apt install jq
+Until then you can still run 'repo-manager self-update', then 'repo-manager --help'.
+```
+
+- Each command only asks for what it uses. `report`, `source`, `exclude` and `config` work without `git`. `self-update` works without `jq`, using the default network settings instead of `config.json`.
+- Optional tools are only mentioned when the menu starts. If `fzf` is missing or too old, you are asked first: `n` keeps the printed menu for good (it sets `useFzf` to `false`), any other key just opens the menu.
 
 ## Install
 
@@ -95,13 +103,11 @@ Run it with no command in a terminal. Every key acts immediately, without Enter.
 - **fzf list** (`config set fzfLayout list`): the menu opens in `fzf`, comes back after every command, and Esc exits.
 - **printed** (no `fzf`, or `config set useFzf false`): the menu is printed after every command.
 
-In `fzf`, short messages such as `Set jobs = 8`, or why a value was rejected, appear in the menu itself: in the header, or above the output in the split layout. The latest one is marked with `●`. Once you do something else it stays there, dimmed and marked `old:`, until a new message replaces it.
+### Split layout
 
-From the menu you can also add sources (a short form: directory with Tab completion, name, search depth; Esc goes back at any step), rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
 
-![The list layout: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
-
-In the split layout (`l` in the settings switches it), each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. The menu column is just wide enough for its text and the output takes the rest of the terminal, also after the window is resized. Esc waits for a running command to finish before it exits.
+Each command's output appears beside the menu as it runs. Commands run in the background, so moving through the menu never interrupts one; while one runs, another key waits. The menu column is just wide enough for its text and the output takes the rest of the terminal, also after the window is resized. Esc waits for a running command to finish before it exits.
 
 **Command queue** (opt-in, split layout only: `config set commandQueue true`, or `k` in the settings). Keys pressed while a command runs are queued instead of refused. The queue is shown under the menu's header, and the top of the output pane says what just happened (queued, taken back, started, finished), in color:
 
@@ -112,15 +118,27 @@ In the split layout (`l` in the settings switches it), each command's output app
 
 Commands keep the options (sources, dry run, ...) they were queued with. The live countdown uses fzf's `--listen` and bash's `/dev/tcp`; where bash lacks `/dev/tcp`, the queue still runs, but the view only changes when you press a key.
 
-![The split layout: the menu on the left, the output of a sync on the right](docs/menu-split.svg)
+### Other layouts
+
+The list layout (`config set fzfLayout list`, or `l` in the settings):
+
+![The list layout: every command on one key, with the current sources and dry-run state in the header](docs/menu-fzf.svg)
 
 Without `fzf`:
 
 ![The same menu printed, grouped into Repositories, Sources and Options](docs/menu.svg)
 
+### Sources and settings
+
+From the menu you can also add sources (a short form: directory with Tab completion, name, search depth; Esc goes back at any step), rescan them for new or removed repos, pick which sources to run on for the current session (`s`), choose which sources are enabled (`e`, saved, so it also applies to the next start and to plain commands), and change every setting, source and exclusion in `config.json` (`c`, saved at once; with dry run on it only shows what it would change).
+
 `c` opens the settings:
 
-![The settings screen: every setting with its current value, plus adding, enabling and removing sources and exclusions](docs/settings.svg)
+![The settings screen after changing jobs: a message in the header, every setting with its current value, and keys for adding, enabling and removing sources and exclusions](docs/settings.svg)
+
+In `fzf`, short messages such as `Set jobs = 8`, or why a value was rejected, appear in the menu itself: in the header, or above the output in the split layout. The latest one is marked with `●`. Once you do something else it stays there, dimmed and marked `old:`, until a new message replaces it.
+
+### Updates
 
 When the menu starts it checks for a new version of repo-manager by fast-forwarding the git clone it runs from (same rules as for your repos: never with local changes or local commits, at most about 5 s when offline). If it updated, it says so and exits; run it again to use the new version. `config set selfUpdate false` turns the check off, and `-n` skips it. Command-line commands never update themselves; use `repo-manager self-update` (usage errors suggest it, in case the command or option is newer than your version), or press `u` in the menu (works even with the check turned off).
 

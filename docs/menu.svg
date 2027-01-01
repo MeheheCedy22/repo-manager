@@ -5,7 +5,7 @@
 <text x="354.0" y="20" fill="#8b949e" font-size="12" text-anchor="middle">repo-manager (without fzf)</text>
 <text x="18.0" y="55" textLength="117.6" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3">$ repo-manager</text>
 <text x="34.8" y="93" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#56d4dd" font-weight="bold">Repo Manager</text>
-<text x="144.0" y="93" textLength="42.0" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">2.1.0</text>
+<text x="144.0" y="93" textLength="50.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">2.15.0</text>
 <text x="34.8" y="112" textLength="436.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">────────────────────────────────────────────────────</text>
 <text x="34.8" y="131" textLength="344.4" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" opacity="0.6">Sources: all enabled (2)  ·  Dry run: off</text>
 <text x="34.8" y="169" textLength="100.8" lengthAdjust="spacingAndGlyphs" xml:space="preserve" fill="#e6edf3" font-weight="bold">Repositories</text>
