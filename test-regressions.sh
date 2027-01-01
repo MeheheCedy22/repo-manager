@@ -592,6 +592,48 @@ part_selfupdate() {
   check "menu u: up to date, menu stays" grep -q 'is up to date' <<<"$out"
 }
 
+part_install_hints() {
+  # --- missing tools: the install command fits the distro. $S/distro.sh reads $S/os-release and finds only the tools in $S/bin
+  export REPO_MANAGER_HOME=$S/hintapp
+  mkdir -p "$S/bin"
+  for k in bash cat chmod comm cp cut date dirname find git grep head jq ls mkdir mktemp mv od ps rm sed sleep sort tail tr uname wc; do
+    ln -s "$(command -v "$k")" "$S/bin/$k"
+  done
+  sed "s|/etc/os-release|$S/os-release|g" "$TOOL" >"$S/distro-tool.sh"
+  printf '#!/bin/bash\nPATH=%q exec bash %q "$@"\n' "$S/bin" "$S/distro-tool.sh" >"$S/distro.sh"
+  rm "$S/bin/jq"
+  hint() { # os-release text -> what the tool says without jq
+    printf '%b' "$1" >"$S/os-release"
+    bash "$S/distro.sh" --color never list 2>&1 | sed 's/sudo //'
+  }
+  m='error: missing required tool(s): jq'
+  check "install: debian"            test "$(hint 'ID=debian\n')" = "$m. Install with: apt install jq"
+  check "install: fedora"            test "$(hint 'NAME="Fedora Linux"\nID=fedora\n')" = "$m. Install with: dnf install jq"
+  check "install: quoted, by ID_LIKE" test "$(hint 'ID_LIKE="opensuse suse"\nID="opensuse-leap"\n')" = "$m. Install with: zypper install jq"
+  check "install: derivative"        test "$(hint 'ID=manjaro\nID_LIKE=arch\n')" = "$m. Install with: pacman -S jq"
+  check "install: unknown distro"    test "$(hint 'ID=other\n')" = "$m"
+  printf '#!/bin/bash\necho jq-1.5\n' >"$S/bin/jq"
+  chmod +x "$S/bin/jq"
+  check "install: too old"           test "$(hint 'ID=alpine\n')" = 'error: jq >= 1.6 is required (found: jq-1.5). Update with: apk add jq'
+  rm "$S/bin/jq"
+  ln -s "$(command -v jq)" "$S/bin/jq"
+
+  if ! command -v python3 >/dev/null; then return; fi # the rest needs a terminal
+  echo ID=debian >"$S/os-release"
+  m='Not installed: fzf timeout. Install with: '
+  out=$(TOOL=$S/distro.sh menu ^ '\n' ^ 0 | sed 's/sudo //')
+  check "install: menu names optional tools, once" test "$(grep -cF "${m}apt install fzf coreutils" <<<"$out")" = 1
+  check "install: menu within 80 columns" test "$(widest "$out")" -le 80
+  # shellcheck disable=SC2016 # expanded by the fake fzf
+  printf '#!/bin/bash\nif [[ $1 == --version ]]; then echo "0.38.0 (debian)"; else exit 2; fi\n' >"$S/bin/fzf"
+  chmod +x "$S/bin/fzf"
+  out=$(TOOL=$S/distro.sh menu ^ 0)
+  check "install: old fzf"           has 'fzf 0.38 is too old, 0.60 is needed' "$out"
+  REPO_MANAGER_HOME=$S/hintapp run config set useFzf false >/dev/null 2>&1
+  out=$(TOOL=$S/distro.sh menu ^ 0)
+  check "install: useFzf false, fzf not mentioned" hasnt 'fzf 0.38' "$out"
+}
+
 # menu parts need a terminal, which python3 provides
 
 part_menu_add() {
@@ -936,7 +978,7 @@ part_fzf_split() {
 PARTS=("$@")
 if (( ! $# )); then
   PARTS=(menu_settings fzf_select fzf_select_keys menu_add_cancel menu_select fzf_menu fzf_settings queue menu_add menu_keys network fzf_split menu_rescan
-         menu_fzf_fallback split menu_enable selfupdate git report paths completion)
+         menu_fzf_fallback split menu_enable selfupdate install_hints git report paths completion)
   for p in $(compgen -A function part_); do
     if [[ " ${PARTS[*]} " != *" ${p#part_} "* ]]; then echo "FAIL  $p is not in PARTS"; fails=$((fails + 1)); fi
   done

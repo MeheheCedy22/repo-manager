@@ -32,6 +32,8 @@ It works with any git host (GitHub, GitLab, Bitbucket, Gitea/Forgejo, Codeberg, 
 - jq >= 1.6
 - optional: `timeout` (or `gtimeout`) and `fzf` >= 0.60 for the menu
 
+If a tool is missing, repo-manager suggests the install command for your system (Debian/Ubuntu, Fedora/RHEL, Arch, openSUSE, Alpine, Void, NixOS and their derivatives, or macOS). It never installs anything itself. Optional tools are only mentioned when the menu opens; `config set useFzf false` also stops the `fzf` suggestion.
+
 ## Install
 
 ```sh

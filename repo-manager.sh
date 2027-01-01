@@ -35,7 +35,7 @@ fi
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
 
-readonly VERSION="2.7.0"
+readonly VERSION="2.8.0"
 PROG=${0##*/}
 readonly PROG
 readonly MAIN_PID=$$
@@ -328,24 +328,59 @@ json_edit() { # file, then jq args (filter last); atomic in-place update
 }
 
 # ------------------------------------------------------------------ requirements / setup
+install_cmd() { # tools -> the command that installs them on this system; nothing if the distro is not known
+  local k v id="" like="" cmd="" sudo="sudo "
+  if (( EUID == 0 )); then sudo=""; fi
+  if [[ $OSTYPE == darwin* ]]; then
+    id=macos
+  elif [[ -r /etc/os-release ]]; then
+    while IFS='=' read -r k v; do
+      v=${v//[\"\']/}
+      case $k in ID) id=$v ;; ID_LIKE) like=$v ;; esac
+    done </etc/os-release
+  fi
+  for k in $id $like; do # a derivative names the distros it is based on in ID_LIKE
+    case $k in
+      macos) cmd="brew install" ;;
+      debian|ubuntu) cmd="${sudo}apt install" ;;
+      fedora|rhel|centos) cmd="${sudo}dnf install" ;;
+      arch) cmd="${sudo}pacman -S" ;;
+      suse|opensuse*) cmd="${sudo}zypper install" ;;
+      alpine) cmd="${sudo}apk add" ;;
+      void) cmd="${sudo}xbps-install -S" ;;
+      nixos) cmd="nix-shell -p" ;;
+      *) continue ;;
+    esac
+    v="$*"
+    printf '%s %s' "$cmd" "${v/timeout/coreutils}"
+    return 0
+  done
+}
+
+install_hint() { # text, tools -> ". text: command", or nothing if the distro is not known
+  local cmd
+  cmd=$(install_cmd "${@:2}")
+  if [[ -n $cmd ]]; then printf '. %s: %s' "$1" "$cmd"; fi
+}
+
 require_tools() {
   local t v
   local -a missing=()
   for t in git jq; do
     command -v "$t" >/dev/null 2>&1 || missing+=("$t")
   done
-  if (( ${#missing[@]} )); then die "missing required tool(s): ${missing[*]}"; fi
+  if (( ${#missing[@]} )); then die "missing required tool(s): ${missing[*]}$(install_hint "Install with" "${missing[@]}")"; fi
 
   v=$(git --version)
   if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
     if (( BASH_REMATCH[1] < 2 || (BASH_REMATCH[1] == 2 && BASH_REMATCH[2] < 23) )); then
-      die "git >= 2.23 is required (found: $v)"
+      die "git >= 2.23 is required (found: $v)$(install_hint "Update with" git)"
     fi
   fi
   v=$(jq --version)
   if [[ $v =~ ([0-9]+)\.([0-9]+) ]]; then
     if (( BASH_REMATCH[1] < 1 || (BASH_REMATCH[1] == 1 && BASH_REMATCH[2] < 6) )); then
-      die "jq >= 1.6 is required (found: $v)"
+      die "jq >= 1.6 is required (found: $v)$(install_hint "Update with" jq)"
     fi
   fi
   if command -v timeout >/dev/null 2>&1; then TIMEOUT_BIN=timeout
@@ -1721,7 +1756,7 @@ menu_say() { # a quick command: with fzf its messages go to the next menu screen
 menu_msg_color() { # errors, warnings and the rest differ
   case $MENU_MSG in
     *error:*) printf '%s' "$C_RED" ;;
-    *warning:*|"Nothing to "*|"No sources "*|--path*) printf '%s' "$C_YEL" ;;
+    *warning:*|"Not installed"*|"Nothing to "*|"No sources "*|--path*) printf '%s' "$C_YEL" ;;
     *) printf '%s' "$C_GRN" ;;
   esac
 }
@@ -1733,7 +1768,7 @@ menu_flush() { # forget keys pressed while the last command ran, so a stray key 
 
 menu_read_key() { # one key press, no Enter needed -> MENU_KEY ("" = Enter)
   local rest
-  if [[ -n $MENU_MSG ]]; then printf '  %s\n' "$MENU_MSG"; MENU_MSG=""; fi # fzf failed
+  if [[ -n $MENU_MSG ]]; then printf '  %s\n' "${MENU_MSG//$'\n'/$'\n'  }"; MENU_MSG=""; fi # no fzf, or it failed
   menu_flush
   read -rs -n 1 -p "  $C_CYN$SYM_PROMPT$C_RST " MENU_KEY || return 1
   read -rs -n 8 -t 0.01 rest || true # rest of a multi-byte key: arrows, accented letters
@@ -1746,6 +1781,20 @@ fzf_usable() { # the menu works without fzf; exit 2 means too old or rejected op
   if [[ ${TERM:-dumb} == dumb ]] || ! command -v fzf >/dev/null 2>&1; then return 1; fi
   fzf --no-input --filter=x </dev/null >/dev/null 2>&1 || rc=$?
   (( rc != 2 ))
+}
+
+menu_optional_tools() { # one line per problem with the optional tools, for the first menu screen
+  local v
+  local -a missing=()
+  if (( USE_FZF )) && ! command -v fzf >/dev/null 2>&1; then missing+=(fzf); fi
+  if [[ -z $TIMEOUT_BIN ]]; then missing+=(timeout); fi
+  if (( ${#missing[@]} )); then
+    printf 'Not installed: %s%s\n' "${missing[*]}" "$(install_hint "Install with" "${missing[@]}")"
+  fi
+  if (( USE_FZF && ! FZF_OK )) && v=$(fzf --version 2>/dev/null) && [[ $v =~ ^0\.([0-9]+) ]] && (( BASH_REMATCH[1] < 60 )); then
+    # distros often package an old one, so their install command would not help
+    printf 'fzf %s is too old, 0.60 is needed: github.com/junegunn/fzf/releases\n' "${BASH_REMATCH[0]}"
+  fi
 }
 
 menu_fzf() { # label color ("" = none), header, then items (key|label|text) -> MENU_KEY ("none" = cancelled); non-zero if fzf failed
@@ -2423,6 +2472,7 @@ interactive_menu() { # the full menu after every command: in fzf when usable, ot
   if (( SELF_UPDATE && ! DRY_RUN )); then self_update auto; fi # exits when it updated
   FZF_OK=0
   if (( USE_FZF )) && fzf_usable; then FZF_OK=1; fi
+  MENU_MSG=$(menu_optional_tools)
   SELF=$(fullpath "$0")
   SPLIT_DIR=$(mktemp -d "$(fullpath "${TMPDIR:-/tmp}")/repoman-menu.XXXXXX")
   while true; do
